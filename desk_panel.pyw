@@ -1,0 +1,607 @@
+"""Панель рабочего стола: карточки сервера Домбота, звука, заряда мыши и геймпада, лимитов Claude.
+
+Запуск без аргументов — сторож (перезапускает панель при падении), --child — сама панель.
+Перетаскивание за любое место, клик по блоку сервера — сайт, клик по кнопке звука — переключить
+устройство, правый клик — меню (разделы, иконки звука, поверх окон, закрыть).
+Настройки: %USERPROFILE%\\dombot-widget\\ (panel.json — панель, config.json — сервер), лог widget.log там же.
+Каждая карточка — свой модуль в panel/: код чтения данных там, разметка и отрисовка — здесь.
+"""
+import ctypes
+import datetime
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import webbrowser
+from ctypes import Structure, byref
+from ctypes.wintypes import DWORD
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from panel import claude, gamepad, mouse, server  # noqa: E402
+from panel.audio import ICON_CHOICES, Audio  # noqa: E402
+from panel.common import (AUDIO_BG, AUDIO_H, AUDIO_LINE, AUDIO_R, BAD, BAR_H, BAR_TRACK, BG,  # noqa: E402
+                          BTN_ACTIVE, BTN_HOVER, CARD, FG, GAP, ICON_FONT, MUTED, OK, RADIUS,
+                          charge_color, level_color, load_panel, log, save_panel, setup_log)
+from panel.ui import Card, Tip, rr_points  # noqa: E402
+
+SECTIONS = [("server", "Сервер"), ("audio", "Звук"), ("mouse", "Мышь"), ("pad", "Геймпад"), ("claude", "Claude")]
+ROW = ("audio", "mouse", "pad")  # одна строка карточек
+
+
+class Panel:
+    def __init__(self):
+        self.cfg = server.load_cfg()          # сервер: key, urls, tg_*
+        self.pc = load_panel()            # панель: позиция, разделы, звук, мышь
+        self.guard = server.Guard(self.cfg)
+        self.base = (self.cfg.get("urls") or [""])[0]
+        self.q = queue.Queue()
+        self.user_exit = False
+
+        self.root = tk.Tk()
+        self.root.title("Панель")
+        self.root.overrideredirect(True)
+        self.root.configure(bg=BG)
+        self.root.attributes("-alpha", 0.94)
+        self.root.attributes("-topmost", bool(self.pc.get("topmost")))
+        pos = self.pc.get("pos") or self.cfg.get("pos")
+        if not pos:
+            pos = [self.root.winfo_screenwidth() - 300, self.root.winfo_screenheight() - 320]
+        self.root.geometry(f"+{pos[0]}+{pos[1]}")
+        self.root.report_callback_exception = lambda *a: log.error("tk callback", exc_info=a)
+
+        self.frame = tk.Frame(self.root, bg=BG, padx=8, pady=8)
+        self.frame.pack()
+        self.cards = []
+        self.drag_widgets = [self.root, self.frame]
+
+        # --- сервер
+        self.sec = {}
+        s = self.section("server")
+        top = tk.Frame(s, bg=CARD)
+        top.pack(fill="x")
+        tk.Label(top, text="🖥 Сервер", bg=CARD, fg=FG, font=("Segoe UI", 10, "bold")).pack(side="left")
+        self.dot = tk.Label(top, text="●", bg=CARD, fg=MUTED, font=("Segoe UI", 10))
+        self.dot.pack(side="right")
+        self.l1 = tk.Label(s, text="…", bg=CARD, fg=FG, font=("Segoe UI", 11), anchor="w", justify="left")
+        self.l1.pack(fill="x", pady=(1, 0))
+        self.l2 = tk.Label(s, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 9), anchor="w", justify="left")
+        self.l2.pack(fill="x")
+        self.l3 = tk.Label(s, text="", bg=CARD, fg=BAD, font=("Segoe UI", 9), anchor="w", justify="left",
+                           wraplength=230)  # предупреждения — показываются, только когда есть
+        self.server_widgets = [s, top, self.dot, self.l1, self.l2, self.l3] + list(top.winfo_children())
+
+        # --- звук и мышь — в одной строке
+        self.row_am = tk.Frame(self.frame, bg=BG)
+        self.drag_widgets.append(self.row_am)
+        s = self.section("audio", self.row_am, card=False)
+        self.audio_cv = tk.Canvas(s, height=AUDIO_H, width=60, bg=BG, highlightthickness=0, cursor="hand2")
+        self.audio_cv.pack(fill="x")
+        self.audio_cv.bind("<Configure>", lambda e: self.draw_audio())
+        self.audio_cv.bind("<Motion>", self.audio_hover)
+        self.audio_cv.bind("<Leave>", lambda e: self.audio_hover(None))
+        self.audio_vis, self.audio_icons, self.audio_hot = [], {}, None
+        self.tip = Tip(self.root)
+        self.devices = []
+        self.audio_sig = None
+        try:
+            self.audio = Audio()
+        except Exception:
+            log.exception("audio init")
+            self.audio = None
+
+        # --- мышь
+        s = self.section("mouse", self.row_am, height=AUDIO_H)
+        self.mouse_l = tk.Label(s, text="🖱 …", bg=CARD, fg=MUTED, font=("Segoe UI", 10))
+        self.mouse_l.pack(expand=True)
+        self.mouse_last = self.pc.get("mouse_last")
+
+        # --- геймпад: карточка видна, только пока он подключён и заряд известен
+        s = self.section("pad", self.row_am, height=AUDIO_H)
+        self.pad_l = tk.Label(s, text="🎮", bg=CARD, fg=MUTED, font=("Segoe UI", 10))
+        self.pad_l.pack(expand=True)
+        self.pads = []
+        for w in (self.pad_l, s, self.sec["pad"]):
+            w.bind("<Enter>", lambda e: self.pads and self.tip.schedule(self.pad_tip(), self.pad_l), add="+")
+            w.bind("<Leave>", lambda e: self.tip.hide(), add="+")
+
+        # --- Claude
+        s = self.section("claude")
+        self.claude_l = tk.Label(s, bg=CARD)  # заголовка нет — подписи в строках полос
+        self.claude_err = tk.Label(s, text="✳ Claude …", bg=CARD, fg=MUTED, font=("Segoe UI", 9), anchor="w")
+        self.claude_err.pack(fill="x")
+        self.bars = {}
+        cl_widgets = [self.claude_l, self.claude_err]
+        for key, title in (("session", "✳ Claude · 5 ч"), ("weekly", "✳ Claude · неделя")):
+            row = tk.Frame(s, bg=CARD)
+            name = tk.Label(row, text=title, bg=CARD, fg=MUTED, font=("Segoe UI", 9))
+            name.pack(side="left")
+            pct = tk.Label(row, text="", bg=CARD, fg=FG, font=("Segoe UI", 9, "bold"))
+            pct.pack(side="right")
+            reset = tk.Label(row, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 8))
+            reset.pack(side="right", padx=(0, 6))
+            cv = tk.Canvas(s, height=BAR_H, width=60, bg=CARD, highlightthickness=0)
+            cv.bind("<Configure>", lambda e, k=key: self.draw_bar(k))
+            self.bars[key] = {"row": row, "pct": pct, "reset": reset, "cv": cv, "val": None}
+            cl_widgets += [row, name, pct, reset, cv]
+
+        for w in self.drag_widgets + self.server_widgets + [self.mouse_l, self.pad_l, self.audio_cv] + cl_widgets:
+            self.bind_drag(w, click=self.audio_click if w is self.audio_cv else None)
+        self.layout()
+        self.root.bind("<Configure>", self.round_corners, add="+")
+
+        mouse.MouseReader(self.q.put).start()
+        threading.Thread(target=claude.claude_worker, args=(self.q.put,), daemon=True).start()
+        threading.Thread(target=gamepad.pad_worker, args=(self.q.put,), daemon=True).start()
+        self.refresh_server()
+        self.root.after(200, self.attach_to_desktop)
+        self.root.bind("<Configure>", lambda e: self.root.after_idle(self.keep_on_screen, e), add="+")
+        self.poll()
+        self.audio_tick()
+
+    # ----- разметка
+    def section(self, key, parent=None, card=True, height=None):
+        """Раздел панели. card=True — скруглённая карточка (возвращается её внутренняя рамка)."""
+        if not card:
+            f = tk.Frame(parent or self.frame, bg=BG)
+            self.sec[key] = f
+            self.drag_widgets.append(f)
+            return f
+        c = Card(parent or self.frame, height)
+        self.sec[key] = c
+        self.cards.append(c)
+        self.drag_widgets += [c, c.body]
+        return c.body
+
+    def layout(self):
+        hidden = set(self.pc.get("hidden_sections", []))
+        if not getattr(self, "pads", None):
+            hidden.add("pad")  # нет подключённого геймпада — карточки нет
+        for f in list(self.sec.values()) + [self.row_am]:
+            f.pack_forget()
+        # карточки сверху вниз; звук, мышь и геймпад — одна строка (звук тянется, остальные справа)
+        blocks = []
+        row = [k for k in ROW if k not in hidden]
+        for key, _ in SECTIONS:
+            if key in hidden:
+                continue
+            if key in ROW:
+                if self.row_am not in blocks:
+                    blocks.append(self.row_am)
+                f = self.sec[key]
+                if key == "audio":
+                    f.pack(side="left", fill="x", expand=True)
+                else:  # side=right: первая упакованная — крайняя справа, поэтому мышь справа, геймпад левее
+                    alone = "audio" not in row
+                    f.pack(side="right", fill="x" if alone else None, expand=alone,
+                           padx=(GAP, 0) if row.index(key) else 0)
+            else:
+                blocks.append(self.sec[key])
+        for i, f in enumerate(blocks):
+            f.pack(fill="x", pady=(GAP if i else 0, 0))
+
+    # ----- скруглённые углы окна (регион окна; Windows 10 сама не скругляет)
+    def round_corners(self, e=None):
+        if e is not None and e.widget is not self.root:
+            return
+        w, h = self.root.winfo_width(), self.root.winfo_height()
+        if (w, h) == getattr(self, "_rgn_size", None) or w < 10:
+            return
+        self._rgn_size = (w, h)
+        try:
+            u, g = ctypes.windll.user32, ctypes.windll.gdi32
+            u.GetParent.restype = ctypes.c_void_p
+            g.CreateRoundRectRgn.restype = ctypes.c_void_p
+            u.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+            hwnd = u.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            u.SetWindowRgn(hwnd, g.CreateRoundRectRgn(0, 0, w + 1, h + 1, 2 * RADIUS, 2 * RADIUS), True)
+        except Exception:
+            log.exception("round corners")
+
+    # ----- перетаскивание / клики
+    def bind_drag(self, w, click=None):
+        w.bind("<ButtonPress-1>", self.press)
+        w.bind("<B1-Motion>", self.drag)
+        w.bind("<ButtonRelease-1>", lambda e: self.release(e, click if click else self.default_click(w)))
+        w.bind("<Button-3>", lambda e: self.menu(e))
+
+    def default_click(self, w):
+        return self.open_site if w in self.server_widgets else None
+
+    def press(self, e):
+        self.dx, self.dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
+        self.px, self.py, self.moved = e.x_root, e.y_root, False
+        self.press_x = e.x
+        self.tip.hide()
+
+    def drag(self, e):
+        if not self.moved and abs(e.x_root - self.px) < 4 and abs(e.y_root - self.py) < 4:
+            return
+        self.moved = True
+        self.root.geometry(f"+{e.x_root - self.dx}+{e.y_root - self.dy}")
+
+    def release(self, e, click):
+        if self.moved:
+            self.pc["pos"] = [self.root.winfo_x(), self.root.winfo_y()]
+            save_panel(self.pc)
+        elif click:
+            click()
+
+    def open_site(self):
+        webbrowser.open(self.base + "/server")
+
+    # ----- меню
+    def menu(self, e):
+        m = tk.Menu(self.root, tearoff=0)
+        dev = self.audio_seg(e.x) if e.widget is self.audio_cv else None
+        if dev:
+            m.add_command(label=dev["name"], state="disabled")
+            icons = tk.Menu(m, tearoff=0)
+            for g, name in ICON_CHOICES:
+                icons.add_command(label=name, command=lambda g=g: self.set_icon(dev["id"], g))
+            icons.add_separator()
+            icons.add_command(label="Автоматически", command=lambda: self.set_icon(dev["id"], None))
+            m.add_cascade(label="Иконка", menu=icons)
+            m.add_command(label="Скрыть кнопку", command=lambda: self.toggle_dev(dev["id"]))
+            m.add_separator()
+        if self.devices:
+            devs = tk.Menu(m, tearoff=0)
+            hidden = set(self.pc.get("audio_hidden", []))
+            for d in self.devices:
+                v = tk.BooleanVar(value=d["id"] not in hidden)
+                devs.add_checkbutton(label=d["name"], variable=v, command=lambda i=d["id"]: self.toggle_dev(i))
+                devs._vars = getattr(devs, "_vars", []) + [v]
+            m.add_cascade(label="Кнопки звука", menu=devs)
+        secs = tk.Menu(m, tearoff=0)
+        hidden = set(self.pc.get("hidden_sections", []))
+        for key, name in SECTIONS:
+            v = tk.BooleanVar(value=key not in hidden)
+            secs.add_checkbutton(label=name, variable=v, command=lambda k=key: self.toggle_section(k))
+            secs._vars = getattr(secs, "_vars", []) + [v]
+        m.add_cascade(label="Разделы", menu=secs)
+        top = tk.BooleanVar(value=bool(self.pc.get("topmost")))
+        m.add_checkbutton(label="Поверх всех окон", variable=top, command=lambda: self.set_topmost(top.get()))
+        m._top = top
+        m.add_separator()
+        m.add_command(label="Обновить", command=self.refresh_all)
+        m.add_command(label="Сайт сервера", command=self.open_site)
+        m.add_command(label="Параметры звука…", command=lambda: subprocess.Popen(["control.exe", "mmsys.cpl"]))
+        m.add_separator()
+        m.add_command(label="Закрыть", command=self.close)
+        m.tk_popup(e.x_root, e.y_root)
+
+    def toggle_section(self, key):
+        h = set(self.pc.get("hidden_sections", []))
+        h.symmetric_difference_update({key})
+        if len(h) == len(SECTIONS):  # хоть что-то должно остаться
+            return
+        self.pc["hidden_sections"] = sorted(h)
+        save_panel(self.pc)
+        self.layout()
+
+    def toggle_dev(self, did):
+        h = set(self.pc.get("audio_hidden", []))
+        h.symmetric_difference_update({did})
+        self.pc["audio_hidden"] = sorted(h)
+        save_panel(self.pc)
+        self.audio_sig = None
+        self.audio_tick(once=True)
+
+    def set_icon(self, did, glyph):
+        icons = self.pc.setdefault("audio_icons", {})
+        if glyph:
+            icons[did] = "%04X" % ord(glyph)
+        else:
+            icons.pop(did, None)
+        save_panel(self.pc)
+        self.audio_sig = None
+        self.audio_tick(once=True)
+
+    def set_topmost(self, on):
+        self.pc["topmost"] = on
+        save_panel(self.pc)
+        self.root.attributes("-topmost", on)
+
+    def refresh_all(self):
+        self.refresh_server()
+        self.audio_sig = None
+        self.audio_tick(once=True)
+
+    def close(self):
+        self.user_exit = True
+        self.root.destroy()
+
+    # ----- «приклеить» к рабочему столу: переживает Win+D, нет в Alt+Tab (как AudioSwitchWidget)
+    def attach_to_desktop(self):
+        try:
+            u = ctypes.windll.user32
+            u.GetParent.restype = ctypes.c_void_p
+            u.FindWindowW.restype = ctypes.c_void_p
+            u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            hwnd = u.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            progman = u.FindWindowW("Progman", None)
+            if progman:
+                u.SetWindowLongPtrW(hwnd, -8, progman)  # GWLP_HWNDPARENT
+            else:
+                self.root.after(1000, self.attach_to_desktop)
+        except Exception:
+            log.exception("attach to desktop")
+
+    # ----- не вылезать за край монитора (панель растёт, когда приходят данные)
+    def keep_on_screen(self, e=None):
+        if e is not None and e.widget is not self.root:
+            return
+        try:
+            class MI(Structure):
+                _fields_ = [("cb", DWORD), ("mon", ctypes.wintypes.RECT), ("work", ctypes.wintypes.RECT),
+                            ("flags", DWORD)]
+            u = ctypes.windll.user32
+            u.MonitorFromPoint.restype = ctypes.c_void_p
+            u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            x, y = self.root.winfo_x(), self.root.winfo_y()
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            mon = u.MonitorFromPoint(ctypes.wintypes.POINT(x + w // 2, y + 10), 2)  # MONITOR_DEFAULTTONEAREST
+            mi = MI()
+            mi.cb = ctypes.sizeof(MI)
+            if not u.GetMonitorInfoW(mon, byref(mi)):
+                return
+            wa = mi.work
+            nx = min(max(x, wa.left), wa.right - w)
+            ny = min(max(y, wa.top), wa.bottom - h)
+            if (nx, ny) != (x, y):
+                self.root.geometry(f"+{nx}+{ny}")
+        except Exception:
+            log.exception("keep on screen")
+
+    # ----- очередь от потоков
+    def poll(self):
+        for c in self.cards:
+            c.fit()
+        try:
+            while True:
+                kind, data = self.q.get_nowait()
+                try:
+                    getattr(self, "show_" + kind)(data)
+                except Exception:
+                    log.exception("show %s", kind)
+        except queue.Empty:
+            pass
+        self.root.after(300, self.poll)
+
+    # ----- сервер
+    def refresh_server(self):
+        threading.Thread(target=self._load_server, daemon=True).start()
+
+    def _load_server(self):
+        server.reload_cfg(self)
+        s, info = server.fetch(self.cfg)
+        try:
+            since = self.guard.update(s is not None)
+            if s is None and since:
+                info += "\nс " + datetime.datetime.fromtimestamp(since).strftime("%H:%M")
+        except Exception:
+            log.exception("guard")
+        self.q.put(("server", (s, info)))
+
+    def show_server(self, data):
+        s, info = data
+        try:
+            if s is None:
+                self.dot.config(fg=MUTED)
+                self.l1.config(text="—")
+                self.l2.config(text=info)
+                self.l3.config(text="")
+                self.l3.pack_forget()
+            else:
+                self.base = info
+                b = s.get("battery")
+                self.dot.config(fg=OK if s["ok"] else BAD)
+                if b:
+                    self.l1.config(text=f"🔋 {b['capacity']} %   🌡 {b['temp'] / 10:.1f} °C")
+                    summ = s.get("summary", {})
+                    self.l2.config(text=f"{summ.get('charge', '')} · ⏱ {summ.get('uptime', '')}\n"
+                                        f"🧠 память {s.get('mem_used_pct', '?')} % · "
+                                        f"{s['mem_avail_kb'] // 1024} МБ своб.")
+                else:
+                    self.l1.config(text="нет данных")
+                    self.l2.config(text="")
+                self.l3.config(text="\n".join("⚠ " + p for p in s["problems"]))
+                if s["problems"]:
+                    self.l3.pack(fill="x")
+                else:
+                    self.l3.pack_forget()
+        except Exception:
+            log.exception("bad status data")
+            self.l1.config(text="—")
+            self.l2.config(text="непонятный ответ сервера")
+        if getattr(self, "_after", None):
+            self.root.after_cancel(self._after)
+        self._after = self.root.after(server.REFRESH_MS, self.refresh_server)
+
+    # ----- звук: опрос раз в 2 с (дёшево), перерисовка только при изменениях
+    def audio_tick(self, once=False):
+        if self.audio:
+            try:
+                self.devices = self.audio.devices()
+            except Exception:
+                log.exception("audio devices")
+                self.devices = []
+            hidden = set(self.pc.get("audio_hidden", []))
+            icons = self.pc.get("audio_icons", {})
+            vis = [d for d in self.devices if d["id"] not in hidden]
+            sig = tuple((d["id"], d["default"], icons.get(d["id"])) for d in vis)
+            if sig != self.audio_sig:
+                self.audio_sig = sig
+                self.audio_vis, self.audio_icons = vis, icons
+                self.draw_audio()
+        if not once:
+            self.root.after(2000, self.audio_tick)
+
+    def draw_audio(self):
+        """Одна скруглённая рамка на всю ширину, внутри кнопки встык, между ними прямые линии.
+        Выбранная — белая (крайняя повторяет скругление рамки), под курсором — подсветка."""
+        cv, vis = self.audio_cv, self.audio_vis
+        cv.delete("all")
+        W, H, r = cv.winfo_width(), AUDIO_H, AUDIO_R
+        if W < 10:
+            return
+        cv.create_polygon(rr_points(0, 0, W - 1, H - 1, r, r, r, r), fill=AUDIO_BG, outline="")
+        if not vis:
+            cv.create_text(W / 2, H / 2, text="нет устройств" if not self.devices else "все кнопки скрыты",
+                           fill=MUTED, font=("Segoe UI", 9))
+            return
+        n = len(vis)
+        sw_ = W / n
+        for i, d in enumerate(vis):
+            x1, x2 = round(i * sw_), round((i + 1) * sw_) - 1
+            rl, rr = (r if i == 0 else 0), (r if i == n - 1 else 0)
+            act, hot = d["default"], i == self.audio_hot
+            if act or hot:
+                cv.create_polygon(rr_points(x1, 0, x2, H - 1, rl, rr, rr, rl),
+                                  fill=BTN_ACTIVE if act else BTN_HOVER, outline="")
+            g = chr(int(self.audio_icons[d["id"]], 16)) if d["id"] in self.audio_icons else Audio.auto_icon(d)
+            cv.create_text((x1 + x2) / 2, H / 2, text=g, font=ICON_FONT, fill=BG if act else FG)
+        for i in range(1, n):
+            x = round(i * sw_)
+            if not (vis[i]["default"] or vis[i - 1]["default"]):
+                cv.create_line(x, 0, x, H, fill=AUDIO_LINE)
+
+    def audio_seg(self, x):
+        if not self.audio_vis:
+            return None
+        i = int(x / (self.audio_cv.winfo_width() / len(self.audio_vis)))
+        return self.audio_vis[min(max(i, 0), len(self.audio_vis) - 1)]
+
+    def audio_hover(self, e):
+        d = self.audio_seg(e.x) if e is not None else None
+        i = self.audio_vis.index(d) if d else None
+        if i != self.audio_hot:
+            self.audio_hot = i
+            self.draw_audio()
+            self.tip.hide()
+            if d:
+                self.tip.schedule(d["name"], self.audio_cv)
+
+    def audio_click(self):
+        d = self.audio_seg(self.press_x)
+        if d and not d["default"]:
+            self.switch_audio(d["id"])
+
+    def switch_audio(self, did):
+        try:
+            Audio.set_default(did)
+        except Exception:
+            log.exception("set default audio")
+        self.audio_sig = None
+        self.audio_tick(once=True)
+
+    # ----- мышь
+    def show_mouse(self, s):
+        if isinstance(s, dict):
+            self.mouse_last = s
+            self.pc["mouse_last"] = s
+            save_panel(self.pc)
+        if s == "nohid":
+            self.mouse_l.config(text="🖱 нет модуля hidapi", fg=MUTED)
+        elif s is None:
+            self.mouse_l.config(text="🖱 —", fg=MUTED)
+        elif self.mouse_last:
+            p = self.mouse_last["pct"]
+            color = charge_color(p)
+            self.mouse_l.config(text=f"🖱 {p} %" + (" ⚡" if self.mouse_last["charging"] else ""), fg=color)
+        else:
+            self.mouse_l.config(text="🖱 ?", fg=MUTED)
+
+    # ----- геймпад
+    def show_pad(self, pads):
+        had = bool(self.pads)
+        self.pads = pads
+        if pads:
+            p = pads[0]
+            pct = p["pct"]
+            self.pad_l.config(text=f"🎮 {'~' if p.get('approx') else ''}{pct} %" + (" ⚡" if p.get("charging") else ""),
+                              fg=charge_color(pct))
+        if had != bool(pads):
+            self.layout()
+
+    def pad_tip(self):
+        return "\n".join(f"{p['name']}: {'~' if p.get('approx') else ''}{p['pct']} %"
+                         + (" (заряжается)" if p.get("charging") else "") for p in self.pads)
+
+    # ----- Claude: две полосы загрузки
+    def show_claude(self, r):
+        if "error" in r and "session_utilization" not in r:
+            self.claude_err.config(text="✳ Claude: " + str(r["error"])[:40])
+            self.claude_err.pack(fill="x")
+            return
+        self.claude_err.pack_forget()
+        for key, fmt in (("session", "%H:%M"), ("weekly", "%d.%m %H:%M")):
+            b = self.bars[key]
+            pct = round(r.get(key + "_utilization", 0) * 100)
+            reset = r.get(key + "_reset")
+            b["val"] = pct
+            b["pct"].config(text=f"{pct} %", fg=level_color(pct))
+            b["reset"].config(text=("до " + datetime.datetime.fromtimestamp(reset).strftime(fmt)) if reset else "")
+            if not b["row"].winfo_ismapped():
+                b["row"].pack(fill="x", pady=(0 if key == "session" else 4, 1))
+                b["cv"].pack(fill="x")
+            self.draw_bar(key)
+
+    def draw_bar(self, key):
+        b = self.bars[key]
+        cv = b["cv"]
+        cv.delete("all")
+        W, H = cv.winfo_width(), BAR_H
+        if W < 10 or b["val"] is None:
+            return
+        r = H // 2
+        cv.create_polygon(rr_points(0, 0, W - 1, H - 1, r, r, r, r), fill=BAR_TRACK, outline="")
+        fw = round((W - 1) * min(max(b["val"], 0), 100) / 100)
+        if fw > 0:
+            rf = min(r, fw // 2)
+            cv.create_polygon(rr_points(0, 0, max(fw, 2 * rf), H - 1, rf, rf, rf, rf),
+                              fill=level_color(b["val"]), outline="")
+
+    def run(self):
+        self.root.mainloop()
+        return self.user_exit
+
+
+def single_instance():
+    k = ctypes.windll.kernel32
+    single_instance.handle = k.CreateMutexW(None, False, "Local\\desk-panel-widget")
+    return k.GetLastError() != 183
+
+
+def watchdog():
+    if not single_instance():
+        return
+    log.info("panel watchdog start")
+    starts = []
+    while True:
+        now = time.time()
+        starts = [t for t in starts if now - t < 600] + [now]
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--child"])
+        code = p.wait()
+        if code == 0:
+            log.info("panel closed by user, watchdog stop")
+            return
+        starts = [t for t in starts if time.time() - t < 600]  # частые падения — за последние 10 мин
+        delay = 5 if len(starts) < 5 else 300
+        log.error("panel died, exit code %s; restart in %s s", code, delay)
+        time.sleep(delay)
+
+
+if __name__ == "__main__":
+    if "--child" in sys.argv:
+        setup_log("panel")
+        log.info("panel start")
+        closed_by_user = Panel().run()
+        log.info("panel exit (user=%s)", closed_by_user)
+        # окно могло исчезнуть вместе с Проводником (владелец — рабочий стол) — тогда пусть сторож перезапустит
+        sys.exit(0 if closed_by_user else 3)
+    else:
+        setup_log("panel-watch")
+        watchdog()
