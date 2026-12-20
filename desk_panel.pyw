@@ -29,6 +29,7 @@ from panel.ui import Card, Tip, rr_points  # noqa: E402
 
 SECTIONS = [("server", "Сервер"), ("audio", "Звук"), ("mouse", "Мышь"), ("pad", "Геймпад"), ("claude", "Claude")]
 ROW = ("audio", "mouse", "pad")  # одна строка карточек
+MOUSE_STALE_H = 24  # мышь шлёт заряд только при событиях: отчёт старше — цифра тусклая
 
 
 class Panel:
@@ -97,6 +98,13 @@ class Panel:
         self.mouse_l = tk.Label(s, text="🖱 …", bg=CARD, fg=MUTED, font=("Segoe UI", 10))
         self.mouse_l.pack(expand=True)
         self.mouse_last = self.pc.get("mouse_last")
+        if self.mouse_last and "ts" not in self.mouse_last:  # сохранено до 2026-12-20 без времени
+            self.mouse_last["ts"] = time.time()
+            save_panel(self.pc)
+        self.mouse_state = "…"
+        for w in (self.mouse_l, s, self.sec["mouse"]):
+            w.bind("<Enter>", lambda e: self.tip.schedule(self.mouse_tip(), self.mouse_l), add="+")
+            w.bind("<Leave>", lambda e: self.tip.hide(), add="+")
 
         # --- геймпад: карточка видна, только пока он подключён и заряд известен
         s = self.section("pad", self.row_am, height=AUDIO_H)
@@ -140,6 +148,7 @@ class Panel:
         self.root.bind("<Configure>", lambda e: self.root.after_idle(self.keep_on_screen, e), add="+")
         self.poll()
         self.audio_tick()
+        self.mouse_tick()
 
     # ----- разметка
     def section(self, key, parent=None, card=True, height=None):
@@ -500,19 +509,54 @@ class Panel:
     # ----- мышь
     def show_mouse(self, s):
         if isinstance(s, dict):
+            s = dict(s, ts=time.time())
             self.mouse_last = s
             self.pc["mouse_last"] = s
             save_panel(self.pc)
+            s = "ok"
+        self.mouse_state = s
+        self.draw_mouse()
+
+    def mouse_stale(self):
+        m = self.mouse_last
+        return not m or time.time() - m.get("ts", 0) > MOUSE_STALE_H * 3600
+
+    def draw_mouse(self):
+        s, m = self.mouse_state, self.mouse_last
         if s == "nohid":
             self.mouse_l.config(text="🖱 нет модуля hidapi", fg=MUTED)
         elif s is None:
             self.mouse_l.config(text="🖱 —", fg=MUTED)
-        elif self.mouse_last:
-            p = self.mouse_last["pct"]
-            color = charge_color(p)
-            self.mouse_l.config(text=f"🖱 {p} %" + (" ⚡" if self.mouse_last["charging"] else ""), fg=color)
+        elif m:
+            p = m["pct"]
+            self.mouse_l.config(text=f"🖱 {p} %" + (" ⚡" if m["charging"] else ""),
+                                fg=MUTED if self.mouse_stale() else charge_color(p))
         else:
             self.mouse_l.config(text="🖱 ?", fg=MUTED)
+
+    def mouse_tick(self):
+        self.draw_mouse()  # отчёт мог устареть, пока мышь молчит
+        self.root.after(60_000, self.mouse_tick)
+
+    def mouse_tip(self):
+        m = self.mouse_last
+        if self.mouse_state is None:
+            head = "Адаптер мыши не найден"
+        elif not m:
+            return "Мышь ещё не присылала заряд"
+        else:
+            head = None
+        if not m:
+            return head
+        ago = (time.time() - m.get("ts", 0)) / 60
+        ago = f"{int(ago)} мин" if ago < 60 else f"{int(ago // 60)} ч" if ago < 48 * 60 else f"{int(ago // 1440)} дн"
+        when = datetime.datetime.fromtimestamp(m.get("ts", 0)).strftime("%d.%m %H:%M")
+        lines = ([head] if head else []) + [
+            f"Отчёт мыши: {when} ({ago} назад)",
+            f"{m['pct']} % · {m['mv'] / 1000:.2f} В · " + ("на станции" if m["charging"] else "не на станции")]
+        if self.mouse_stale():
+            lines.append("Старше суток: мышь шлёт заряд, только когда он меняется")
+        return "\n".join(lines)
 
     # ----- геймпад
     def show_pad(self, pads):
