@@ -20,16 +20,20 @@ from ctypes import Structure, byref
 from ctypes.wintypes import DWORD
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from panel import claude, gamepad, mouse, server  # noqa: E402
+from panel import claude, gamepad, mouse, server, steam, weather  # noqa: E402
 from panel.audio import ICON_CHOICES, Audio  # noqa: E402
 from panel.common import (AUDIO_BG, AUDIO_H, AUDIO_LINE, AUDIO_R, BAD, BAR_H, BAR_TRACK, BG,  # noqa: E402
                           BTN_ACTIVE, BTN_HOVER, CARD, FG, GAP, ICON_FONT, MUTED, OK, RADIUS,
                           charge_color, level_color, load_panel, log, save_panel, setup_log)
 from panel.ui import Card, Tip, rr_points  # noqa: E402
 
-SECTIONS = [("server", "Сервер"), ("audio", "Звук"), ("mouse", "Мышь"), ("pad", "Геймпад"), ("claude", "Claude")]
-ROW = ("audio", "mouse", "pad")  # одна строка карточек
+SECTIONS = [("server", "Сервер"), ("audio", "Звук"), ("mouse", "Мышь"), ("pad", "Геймпад"),
+            ("weather", "Погода"), ("steam", "Загрузки Steam"), ("claude", "Claude")]
+# строки из нескольких карточек: первая тянется, остальные прижаты вправо (в порядке справа налево)
+ROWS = (("audio", "mouse", "pad"), ("weather", "steam"))
 MOUSE_STALE_H = 24  # мышь шлёт заряд только при событиях: отчёт старше — цифра тусклая
+WEATHER_H, WEATHER_CELL, WEATHER_GAP = 56, 36, 4  # погода: высота мини-карточек, их мин. ширина, промежуток
+WEATHER_FIRST = 14  # насколько первая мини-карточка шире остальных
 
 
 class Panel:
@@ -115,6 +119,25 @@ class Panel:
             w.bind("<Enter>", lambda e: self.pads and self.tip.schedule(self.pad_tip(), self.pad_l), add="+")
             w.bind("<Leave>", lambda e: self.tip.hide(), add="+")
 
+        # --- погода и загрузки Steam — вторая строка (Steam видна только во время загрузки)
+        self.row_ws = tk.Frame(self.frame, bg=BG)
+        self.drag_widgets.append(self.row_ws)
+        s = self.section("weather", self.row_ws, card=False)
+        self.weather_cv = tk.Canvas(s, height=WEATHER_H, width=60, bg=BG, highlightthickness=0, cursor="hand2")
+        self.weather_cv.pack(fill="x")
+        self.weather_cv.bind("<Configure>", lambda e: self.draw_weather())
+        self.weather_cv.bind("<Motion>", self.weather_hover)
+        self.weather_cv.bind("<Leave>", lambda e: self.weather_hover(None))
+        self.weather, self.weather_cells, self.weather_hot = None, [], None
+        s2 = self.section("steam", self.row_ws, height=AUDIO_H)
+        self.steam_l = tk.Label(s2, text="", bg=CARD, fg=FG, font=("Segoe UI", 10), cursor="hand2")
+        self.steam_l.pack(expand=True)
+        self.downloads = []
+        for w in (self.steam_l, s2, self.sec["steam"]):
+            w.bind("<Enter>", lambda e: (t := self.steam_tip()) and self.tip.schedule(t, self.steam_l), add="+")
+            w.bind("<Leave>", lambda e: self.tip.hide(), add="+")
+        self.rows = {self.row_am: ROWS[0], self.row_ws: ROWS[1]}
+
         # --- Claude
         s = self.section("claude")
         self.claude_l = tk.Label(s, bg=CARD)  # заголовка нет — подписи в строках полос
@@ -135,14 +158,19 @@ class Panel:
             self.bars[key] = {"row": row, "pct": pct, "reset": reset, "cv": cv, "val": None}
             cl_widgets += [row, name, pct, reset, cv]
 
-        for w in self.drag_widgets + self.server_widgets + [self.mouse_l, self.pad_l, self.audio_cv] + cl_widgets:
-            self.bind_drag(w, click=self.audio_click if w is self.audio_cv else None)
+        for w in self.drag_widgets + self.server_widgets + [self.mouse_l, self.pad_l, self.audio_cv,
+                                                             self.weather_cv, self.steam_l] + cl_widgets:
+            click = {self.audio_cv: self.audio_click, self.steam_l: self.open_steam,
+                     self.weather_cv: self.weather_toggle}.get(w)
+            self.bind_drag(w, click=click)
         self.layout()
         self.root.bind("<Configure>", self.round_corners, add="+")
 
         mouse.MouseReader(self.q.put).start()
         threading.Thread(target=claude.claude_worker, args=(self.q.put,), daemon=True).start()
         threading.Thread(target=gamepad.pad_worker, args=(self.q.put,), daemon=True).start()
+        threading.Thread(target=weather.weather_worker, args=(self.q.put, self.weather_place), daemon=True).start()
+        threading.Thread(target=steam.steam_worker, args=(self.q.put,), daemon=True).start()
         self.refresh_server()
         self.root.after(200, self.attach_to_desktop)
         self.root.bind("<Configure>", lambda e: self.root.after_idle(self.keep_on_screen, e), add="+")
@@ -168,26 +196,32 @@ class Panel:
         hidden = set(self.pc.get("hidden_sections", []))
         if not getattr(self, "pads", None):
             hidden.add("pad")  # нет подключённого геймпада — карточки нет
-        for f in list(self.sec.values()) + [self.row_am]:
+        if not getattr(self, "weather", None):
+            hidden.add("weather")  # нет города или ещё нет данных
+        if not getattr(self, "downloads", None):
+            hidden.add("steam")  # Steam ничего не качает
+        rows = getattr(self, "rows", {})
+        for f in list(self.sec.values()) + list(rows):
             f.pack_forget()
-        # карточки сверху вниз; звук, мышь и геймпад — одна строка (звук тянется, остальные справа)
+        # карточки сверху вниз; в строке первая тянется, остальные справа (первая упакованная — крайняя справа)
         blocks = []
-        row = [k for k in ROW if k not in hidden]
         for key, _ in SECTIONS:
             if key in hidden:
                 continue
-            if key in ROW:
-                if self.row_am not in blocks:
-                    blocks.append(self.row_am)
-                f = self.sec[key]
-                if key == "audio":
-                    f.pack(side="left", fill="x", expand=True)
-                else:  # side=right: первая упакованная — крайняя справа, поэтому мышь справа, геймпад левее
-                    alone = "audio" not in row
-                    f.pack(side="right", fill="x" if alone else None, expand=alone,
-                           padx=(GAP, 0) if row.index(key) else 0)
-            else:
+            frame, keys = next(((fr, ks) for fr, ks in rows.items() if key in ks), (None, None))
+            if not frame:
                 blocks.append(self.sec[key])
+                continue
+            if frame not in blocks:
+                blocks.append(frame)
+            vis = [k for k in keys if k not in hidden]
+            f = self.sec[key]
+            if key == keys[0]:
+                f.pack(side="left", fill="x", expand=True)
+            else:
+                alone = keys[0] not in vis
+                f.pack(side="right", fill="x" if alone else None, expand=alone,
+                       padx=(GAP, 0) if vis.index(key) else 0)
         for i, f in enumerate(blocks):
             f.pack(fill="x", pady=(GAP if i else 0, 0))
 
@@ -551,12 +585,118 @@ class Panel:
         ago = (time.time() - m.get("ts", 0)) / 60
         ago = f"{int(ago)} мин" if ago < 60 else f"{int(ago // 60)} ч" if ago < 48 * 60 else f"{int(ago // 1440)} дн"
         when = datetime.datetime.fromtimestamp(m.get("ts", 0)).strftime("%d.%m %H:%M")
-        lines = ([head] if head else []) + [
-            f"Отчёт мыши: {when} ({ago} назад)",
-            f"{m['pct']} % · {m['mv'] / 1000:.2f} В · " + ("на станции" if m["charging"] else "не на станции")]
-        if self.mouse_stale():
-            lines.append("Старше суток: мышь шлёт заряд, только когда он меняется")
-        return "\n".join(lines)
+        out = [f"🖱  Мышь · {m['pct']} %\n{m['mv'] / 1000:.2f} В · " + ("на станции ⚡" if m["charging"] else "не на станции"),
+               f"~последний отчёт {when} ({ago} назад)"
+               + ("\nстарше суток: мышь шлёт заряд, только когда он меняется" if self.mouse_stale() else "")]
+        if head:
+            out.insert(0, head)
+        return "\n\n".join(out)
+
+    # ----- погода
+    def weather_place(self):
+        w = self.pc.get("weather") or {}
+        return (w.get("city", ""), w["lat"], w["lon"]) if "lat" in w and "lon" in w else None
+
+    def show_weather(self, w):
+        had = bool(self.weather)
+        self.weather = w
+        self.draw_weather()
+        if had != bool(w):
+            self.layout()
+
+    def weather_days(self):
+        return self.pc.get("weather_mode") == "days"
+
+    def weather_toggle(self):
+        self.pc["weather_mode"] = "hours" if self.weather_days() else "days"
+        save_panel(self.pc)
+        self.tip.hide()
+        self.weather_hot = None
+        self.draw_weather()
+
+    def draw_weather(self):
+        """Ряд вертикальных мини-карточек: «сейчас» + ближайшие часы или сегодня + следующие дни.
+        Сколько влезет по ширине; первая выделена."""
+        cv, w = self.weather_cv, self.weather
+        cv.delete("all")
+        W, H = cv.winfo_width(), WEATHER_H
+        self.weather_cells = []
+        if W < 10 or not w:
+            return
+        n = max(1, (W + WEATHER_GAP - WEATHER_FIRST) // (WEATHER_CELL + WEATHER_GAP))  # первая шире: «сегодня»
+        if self.weather_days():
+            cells = [("сегодня" if not i else f"{weather.WEEKDAYS[datetime.date.fromisoformat(d['date']).weekday()]} "
+                      f"{int(d['date'][8:])}", weather.icon(d["code"]), f"{d['max']:.0f}°", f"{d['min']:.0f}°",
+                      weather.day_tip(d)) for i, d in enumerate(w["days"][:n])]
+        else:
+            cells = [("сейчас", weather.icon(w["code"], w["day"]), f"{w['temp']:.0f}°", None,
+                      weather.tip(w, w.get("city", "")))]
+            cells += [(h["t"][:2], weather.icon(h["code"], h["day"]), f"{h['temp']:.0f}°", None, weather.hour_tip(h))
+                      for h in w["hours"][:n - 1]]
+        n = len(cells)
+        cw = (W - WEATHER_GAP * (n - 1) - WEATHER_FIRST) / n
+        for i, (label, ic, hi, lo, tip) in enumerate(cells):
+            x1 = round(i * (cw + WEATHER_GAP) + (WEATHER_FIRST if i else 0))
+            x2 = round((i + 1) * cw + i * WEATHER_GAP + WEATHER_FIRST) - 1
+            cx = (x1 + x2) / 2
+            fill = BTN_HOVER if i == 0 or i == self.weather_hot else CARD
+            cv.create_polygon(rr_points(x1, 0, x2, H - 1, AUDIO_R, AUDIO_R, AUDIO_R, AUDIO_R), fill=fill, outline="")
+            cv.create_text(cx, 10, text=label, fill=FG if i == 0 else MUTED, font=("Segoe UI", 8))
+            cv.create_text(cx, 27, text=ic, fill=FG, font=("Segoe UI Emoji", 12))
+            if lo is None:
+                cv.create_text(cx, 45, text=hi, fill=FG, font=("Segoe UI", 9, "bold"))
+            else:
+                cv.create_text(cx - 1, 45, text=hi, fill=FG, font=("Segoe UI", 8, "bold"), anchor="e")
+                cv.create_text(cx + 1, 45, text=lo, fill=MUTED, font=("Segoe UI", 8), anchor="w")
+            self.weather_cells.append((x1, x2, tip))
+
+    def weather_hover(self, e):
+        i = None
+        if e is not None:
+            i = next((k for k, (x1, x2, _) in enumerate(self.weather_cells) if x1 <= e.x <= x2 + WEATHER_GAP), None)
+        if i != self.weather_hot:
+            self.weather_hot = i
+            self.draw_weather()
+            self.tip.hide()
+            if i is not None:
+                self.tip.schedule(self.weather_cells[i][2], self.weather_cv)
+
+    # ----- загрузки Steam
+    def show_steam(self, downloads):
+        had = bool(self.downloads)
+        self.downloads = downloads
+        if downloads:
+            d = downloads[0]
+            if d["paused"]:
+                txt, fg = "⏸ Steam", MUTED
+            elif d["step"] == "install":
+                txt, fg = "⚙ Steam", FG
+            else:
+                pct = f"{d['done'] * 100 // d['total']} %" if d["total"] else "…"
+                spd = f" · {steam.fmt_bytes(d['speed'])}/с" if d.get("speed") else ""
+                txt, fg = f"⬇ {pct}{spd}", OK
+            self.steam_l.config(text=txt + (f" +{len(downloads) - 1}" if len(downloads) > 1 else ""), fg=fg)
+        if had != bool(downloads):
+            self.layout()
+
+    def steam_tip(self):
+        if not self.downloads:
+            return None
+        out = ["⬇  Загрузки Steam"]
+        for d in self.downloads:
+            state = "пауза" if d["paused"] else "установка" if d["step"] == "install" else \
+                "скачивается" if d["step"] == "download" else "в очереди"
+            size = f"{steam.fmt_bytes(d['done'])} из {steam.fmt_bytes(d['total'])}" if d["total"] else ""
+            spd = f" · {steam.fmt_bytes(d['speed'])}/с" if d.get("speed") and not d["paused"] else ""
+            out.append(f"{d['name']}\n{state}" + (f" · {size}{spd}" if size else ""))
+        out.append("~клик — загрузки в Steam")
+        return "\n\n".join(out)
+
+    def open_steam(self):
+        try:
+            os.startfile("steam://open/downloads")
+        except OSError:
+            log.exception("open steam")
 
     # ----- геймпад
     def show_pad(self, pads):
@@ -571,8 +711,8 @@ class Panel:
             self.layout()
 
     def pad_tip(self):
-        return "\n".join(f"{p['name']}: {'~' if p.get('approx') else ''}{p['pct']} %"
-                         + (" (заряжается)" if p.get("charging") else "") for p in self.pads)
+        return "🎮  Геймпад\n\n" + "\n".join(f"{p['name']}: {'~' if p.get('approx') else ''}{p['pct']} %"
+                                           + (" ⚡ заряжается" if p.get("charging") else "") for p in self.pads)
 
     # ----- Claude: две полосы загрузки
     def show_claude(self, r):

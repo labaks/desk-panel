@@ -42,7 +42,10 @@ class MouseReader(threading.Thread):
                         beat = time.time() + 1
                     r = h.read(64)
                     if r and len(r) >= 7 and r[0] == 0x0B and r[1] == 0x0B:
-                        self.put(("mouse", {"pct": r[5], "charging": bool(r[6]), "mv": r[3] | (r[4] << 8)}))
+                        # пишем сырой отчёт: флаг станции однажды пришёл, когда мышь на станцию не ставили
+                        log.info("mouse report: %s", bytes(r[:12]).hex(" "))
+                        if r[2] == 0x01:
+                            self.put(("mouse", {"pct": r[5], "charging": bool(r[6]), "mv": r[3] | (r[4] << 8)}))
                     elif not r:
                         time.sleep(0.1)
             except Exception as e:

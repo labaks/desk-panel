@@ -1,8 +1,11 @@
 """Общие элементы окна: скруглённая карточка, подсказка, скруглённый прямоугольник."""
+import ctypes
 import math
 import tkinter as tk
 
-from .common import BG, CARD, CARD_PAD, CARD_R, FG
+from .common import BG, CARD, CARD_PAD, CARD_R, FG, MUTED
+
+TIP_BG, TIP_LINE = "#2b2f34", "#41464d"
 
 class Card(tk.Canvas):
     """Скруглённая карточка: холст с фоном-многоугольником и рамкой body внутри.
@@ -55,13 +58,38 @@ class Tip:
         self.job = self.root.after(450, lambda: self.show(text, widget))
 
     def show(self, text, widget):
+        """Текст подсказки: блоки через пустую строку, между ними — тонкая линия. Первая строка —
+        заголовок (жирный), если в подсказке больше одной строки. Блок, начатый с «~», — мелкий серый."""
         self.job = None
         x, y = self.root.winfo_pointerx() + 12, widget.winfo_rooty() + widget.winfo_height() + 6
         self.win = t = tk.Toplevel(self.root)
         t.overrideredirect(True)
         t.attributes("-topmost", True)
         t.geometry(f"+{x}+{y}")
-        tk.Label(t, text=text, bg="#2b2f34", fg=FG, font=("Segoe UI", 9), padx=6, pady=2).pack()
+        box = tk.Frame(t, bg=TIP_BG, highlightthickness=1, highlightbackground=TIP_LINE, padx=10, pady=7)
+        box.pack()
+        blocks = [b.strip("\n") for b in text.split("\n\n") if b.strip()]
+        if len(blocks) == 1 and "\n" not in blocks[0]:  # одна строка — просто текст
+            tk.Label(box, text=blocks[0], bg=TIP_BG, fg=FG, font=("Segoe UI", 10)).pack(anchor="w")
+        else:
+            head, _, rest = blocks[0].partition("\n")
+            tk.Label(box, text=head, bg=TIP_BG, fg=FG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+            blocks[0] = rest  # остаток первого блока идёт сразу под заголовком, без линии
+            for i, b in enumerate(blocks):
+                if not b:
+                    continue
+                if i:
+                    tk.Frame(box, bg=TIP_LINE, height=1).pack(fill="x", pady=(6, 4))
+                muted = b.startswith("~")
+                tk.Label(box, text=b.lstrip("~").strip(), bg=TIP_BG, fg=MUTED if muted else FG, justify="left",
+                         font=("Segoe UI", 9 if muted else 10)).pack(anchor="w", pady=(2, 0) if not i else 0)
+        t.update_idletasks()  # не вылезать за край монитора: вправо — сдвинуть, вниз — показать над элементом
+        tw, th = t.winfo_reqwidth(), t.winfo_reqheight()
+        left, top, right, bottom = work_area(x, y)
+        nx = max(min(x, right - 4 - tw), left)
+        ny = y if y + th <= bottom - 4 else max(widget.winfo_rooty() - th - 6, top)
+        if (nx, ny) != (x, y):
+            t.geometry(f"+{nx}+{ny}")
 
     def hide(self):
         if self.job:
@@ -70,6 +98,23 @@ class Tip:
         if self.win:
             self.win.destroy()
             self.win = None
+
+
+def work_area(x, y):
+    """Рабочая область (без панели задач) монитора, на котором точка x, y."""
+    from ctypes import wintypes as wt
+
+    class MI(ctypes.Structure):
+        _fields_ = [("cb", wt.DWORD), ("mon", wt.RECT), ("work", wt.RECT), ("flags", wt.DWORD)]
+    u = ctypes.windll.user32
+    u.MonitorFromPoint.restype = ctypes.c_void_p
+    u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    mi = MI()
+    mi.cb = ctypes.sizeof(MI)
+    if not u.GetMonitorInfoW(u.MonitorFromPoint(wt.POINT(x, y), 2), ctypes.byref(mi)):
+        return 0, 0, u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+    w = mi.work
+    return w.left, w.top, w.right, w.bottom
 
 
 def rr_points(x1, y1, x2, y2, rtl, rtr, rbr, rbl, steps=8):

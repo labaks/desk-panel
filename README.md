@@ -8,6 +8,8 @@
 | Звук | кнопки устройств вывода, клик — сделать устройством по умолчанию | `panel/audio.py` |
 | Мышь | заряд 8BitDo Retro R8 (через 2.4G-адаптер) | `panel/mouse.py` |
 | Геймпад | заряд подключённого геймпада: Bluetooth LE (из Windows), DualSense, Pro Controller / Joy-Con, Xbox; видна, только пока он подключён | `panel/gamepad.py` |
+| Погода | ряд мини-карточек: сейчас + ближайшие часы, клик — сегодня + следующие дни; подробности в подсказке над каждой (Open-Meteo, без ключа); город — `weather` в `panel.json` | `panel/weather.py` |
+| Загрузки Steam | прогресс и скорость, пока Steam что-то качает; клик — загрузки в Steam | `panel/steam.py` |
 | Claude | лимиты Claude: 5 часов и неделя | `panel/claude.py` |
 
 Окно и отрисовка — `desk_panel.pyw`, общие цвета и настройки — `panel/common.py`, скруглённые карточки — `panel/ui.py`.
@@ -29,7 +31,7 @@ pythonw desk_panel.pyw
 
 Папка `%USERPROFILE%\dombot-widget\` (не AppData: приложения из Microsoft Store видят подменённую копию):
 
-- `panel.json` — позиция, скрытые разделы, кнопки звука;
+- `panel.json` — позиция, скрытые разделы, кнопки звука, город погоды `"weather": {"city": "…", "lat": …, "lon": …}`;
 - `config.json` — сервер: `key`, `urls`, `tg_token`, `tg_chat`. Задать:
   `python -m panel.server --set-key KEY`, `--set-urls URL…`, `--set-telegram TOKEN CHAT_ID`;
 - `widget.log` — лог, `alert.json` — состояние тревоги.
