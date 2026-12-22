@@ -7,6 +7,7 @@
 качает их сам; фото идут через сервер — он уменьшает их под экран. Пока телевизор играет, компьютер не засыпает.
 Экран: если этот компьютер — «хост» и на любом пульте нажали «Экран», сервер присылает просьбу, а отдельный процесс
 panel/screen.py раздаёт экран и звук (порт screen_port); телевизор и браузеры берут поток прямо отсюда.
+Доска: с тем же запросом входящих приходят правки, сделанные на доске с телефона (panel/board.py).
 Проводник: «Отправить» → «Домбот — на телефон / на телевизор» (send.pyw) просит о том же эту же программу.
 
 config.json: "urls" — адреса сервера, "device_key" — ключ этого компьютера (сайт → «Передача» → «Компьютеры»),
@@ -32,7 +33,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 
-from . import clipboard, screen
+from . import board, clipboard, hush, screen
 from .common import CFG_DIR, log
 from .server import CFG, load_cfg, save_cfg
 
@@ -118,6 +119,7 @@ class Share:
         self.dir = self.cfg.get("share_dir") or os.path.join(downloads_dir(), "Домбот")
         self.port = int(self.cfg.get("share_port") or PORT)
         self.httpd = None
+        self.board = board.Board(self)
         self.screen, self.monitors = None, None   # процесс трансляции; мониторы, о которых сервер уже знает
 
     @property
@@ -136,6 +138,8 @@ class Share:
         except OSError:
             log.exception("share: port %s", self.port)
         threading.Thread(target=self.inbox_loop, daemon=True).start()
+        self.board.start()
+        threading.Thread(target=hush.restore, daemon=True).start()   # если прошлая трансляция оборвалась вместе с Панелью
 
     def say(self, kind, **kw):
         self.put(("share", {"kind": kind, **kw}))
@@ -183,15 +187,18 @@ class Share:
                 else:
                     self.hello()
                     t = time.time()
-                    r = self.call(f"/api/dev/inbox?wait={WAIT_S}", timeout=WAIT_S + 10)
-                    fails = 0
+                    r = self.call(f"/api/dev/inbox?wait={WAIT_S}" + (f"&board={self.board.hash}" if self.board.ready else ""),
+                                  timeout=WAIT_S + 10)
+                    fails, waited = 0, time.time() - t > 2
                     for o in r.get("orders", []):
                         if o.get("do") == "screen":
                             threading.Thread(target=self.show_screen, args=(o,), daemon=True).start()
                     for it in r["items"]:
                         self.take(it)
+                    if self.board.ready:
+                        self.board.take(r.get("board") or {})
                     err = None
-                    if r["items"] or r.get("orders") or time.time() - t > 2:
+                    if r["items"] or r.get("orders") or waited or (r.get("board") or {}).get("ops"):
                         wait = 0             # сервер ждал сам — спрашивать снова сразу
             except ShareError as e:
                 if str(e) != err:            # в лог — один раз, пока причина не сменится
@@ -337,6 +344,7 @@ class Share:
                                                cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             p.stdin.write((json.dumps({"port": port, "token": o["token"], "monitor": o.get("monitor", 0)}) + "\n").encode())
             p.stdin.flush()                  # stdin остаётся открытым: закроется вместе с Панелью — и трансляция закончится
+            threading.Thread(target=self.after_screen, args=(p,), daemon=True).start()
             for _ in range(60):
                 try:
                     socket.create_connection(("127.0.0.1", port), timeout=1).close()
@@ -356,6 +364,12 @@ class Share:
             self.say("error" if err else "screen", text=err or "Экран этого компьютера сейчас видно другим")
         except ShareError as e:
             self.say("error", text=str(e))
+
+    def after_screen(self, p):
+        """Трансляция сама возвращает звук компьютеру; здесь — на случай, если её убили."""
+        p.wait()
+        if self.screen in (None, p):
+            hush.restore()
 
     def stop_screen(self):
         p, self.screen = self.screen, None

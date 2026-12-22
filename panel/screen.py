@@ -4,6 +4,7 @@
 Параметры — одна строка JSON в stdin: {"port", "token", "monitor", "fps"}; stdin закрылся — процесс выходит.
 Зрители — страница /live на сервере Домбота (телевизор, другой компьютер, телефон): она забирает поток
 http://этот-компьютер:port/<token> и сама собирает из него видео. GET …/<token>/stop — закончить. Без зрителей IDLE_S секунд — процесс выходит сам.
+Пока смотрит телевизор, этот компьютер молчит (panel/hush.py), а громкость в потоке от его ползунка не зависит.
 
 Поток — сообщения: тип (1 байт), время (8 байт, мкс от начала), длина (4 байта), данные. Порядок байт — старший первым.
 Типы: 0 сведения (JSON), 1 настройки видео (SPS и PPS, перед каждым длина 4 байта), 2 ключевой кадр, 3 обычный кадр
@@ -12,6 +13,7 @@ http://этот-компьютер:port/<token> и сама собирает и�
 
 Нужен пакет av (PyAV). Захват — Desktop Duplication (ddagrab), кодирует видеокарта, а если не может — процессор.
 """
+import array
 import collections
 import ctypes
 import gc
@@ -29,8 +31,10 @@ from ctypes.wintypes import BOOL, DWORD, HMONITOR, RECT, UINT, WCHAR, WORD
 from fractions import Fraction
 
 from .common import log, setup_log
+from .hush import Hush
 
 IDLE_S = 600                     # заканчивают кнопкой; это на случай, если забыли
+TV_GONE_S = 6                    # телевизор пропал на столько — он больше не смотрит (обрыв он чинит за пару секунд)
 MAX_QUEUE = 8 * 1024 * 1024      # столько байт ждёт медленного зрителя, дальше — пропуск до ключевого кадра
 INFO, VCONF, VKEY, VFRAME, ACONF, AFRAME = range(6)
 RATE, ASAMPLES = 48000, 1024
@@ -94,6 +98,7 @@ class Hub:
         self.key = threading.Event()     # нужен ключевой кадр
         self.t0 = time.perf_counter()
         self.last = time.time()          # когда в последний раз были зрители
+        self.tv_at = 0                   # …и телевизор
 
     def now(self):
         return int((time.perf_counter() - self.t0) * 1e6)
@@ -108,8 +113,9 @@ class Hub:
             for c in self.clients:
                 c.put(kind, msg)
 
-    def join(self):
+    def join(self, tv=False):
         c = Client()
+        c.tv = tv
         with self.lock:
             for kind in (INFO, ACONF, VCONF):
                 if kind in self.conf:
@@ -122,6 +128,12 @@ class Hub:
         with self.lock:
             self.clients.discard(c)
             self.last = time.time()
+
+    def on_tv(self):
+        with self.lock:
+            if any(c.tv for c in self.clients):
+                self.tv_at = time.time()
+        return time.time() - self.tv_at < TV_GONE_S
 
 
 class Client:
@@ -154,7 +166,13 @@ class Client:
             return out
 
 
-HUB = Hub()
+HUB, HUSH = Hub(), Hush()
+
+
+def leave():
+    """Выйти из процесса, вернув компьютеру звук."""
+    HUSH.close()
+    os._exit(0)
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -178,7 +196,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             log.info("screen: stopped by the server")
-            os._exit(0)
+            leave()
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -187,7 +205,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.connection.settimeout(20)
-        c = HUB.join()
+        c = HUB.join("CrKey" in self.headers.get("User-Agent", ""))   # так представляется Chromecast
         log.info("screen: viewer %s", self.client_address[0])
         try:
             while True:
@@ -297,8 +315,8 @@ def _loopback(device):
     iid = lambda s: comtypes.GUID(s)  # noqa: E731
     client = device.Activate(byref(iid("{1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}")), comtypes.CLSCTX_ALL, None)
     client = c_void_p(client if isinstance(client, int) else client.value)
-    wf = _WaveFormat(1, 2, RATE, RATE * 4, 4, 16, 0)
-    # LOOPBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY: Windows сам приведёт звук к 48 кГц, стерео, 16 бит
+    wf = _WaveFormat(3, 2, RATE, RATE * 8, 8, 32, 0)
+    # LOOPBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY: Windows сам приведёт звук к 48 кГц, стерео, float
     _com(client, 3, DWORD, DWORD, ctypes.c_int64, ctypes.c_int64, POINTER(_WaveFormat), c_void_p)(
         0, 0x20000 | 0x80000000 | 0x08000000, 2_000_000, 0, byref(wf), None)
     cap = c_void_p()
@@ -317,14 +335,21 @@ def _read(cap):
             byref(data), byref(n), byref(flags), None, None)
         if not n.value:
             return out
-        out += b"\0" * (n.value * 4) if flags.value & 2 else ctypes.string_at(data, n.value * 4)   # 2 — тишина
+        out += b"\0" * (n.value * 8) if flags.value & 2 else ctypes.string_at(data, n.value * 8)   # 2 — тишина
         _com(cap, 4, UINT)(n.value)
+
+
+def louder(data, gain):
+    if gain < 1.01 or not any(data):
+        return data
+    return array.array("f", [max(-1.0, min(1.0, x * gain)) for x in array.array("f", data)]).tobytes()
 
 
 def sound():
     """AAC без разрывов: когда компьютер молчит, Windows не отдаёт ничего — вставляется тишина."""
     import av
-    from .audio import Audio
+    import comtypes
+    from .audio import Audio, Volume
     audio = Audio()
     enc = av.CodecContext.create("aac", "w")
     enc.sample_rate, enc.layout, enc.format, enc.bit_rate = RATE, "stereo", "fltp", 160_000
@@ -332,8 +357,10 @@ def sound():
     enc.open()
     HUB.put(ACONF, 0, bytes(enc.extradata))
     conv = av.AudioResampler(format="fltp", layout="stereo", rate=RATE)
-    dev = client = cap = None
-    pcm, sent, start, looked = b"", 0, HUB.now(), 0
+    dev = client = cap = vol = None
+    pcm, sent, start, looked, hushed = b"", 0, HUB.now(), 0, 0
+    # усиление за последние ~0,1 с: берём наименьшее, чтобы сдвиг ползунка вверх не дал громкого щелчка
+    gains = collections.deque(maxlen=10)
     while True:
         if time.time() - looked > 2:     # звук переключили на другое устройство
             looked = time.time()
@@ -343,19 +370,25 @@ def sound():
                     for o in (cap, client):
                         if o:
                             _com(o, 2)()
-                    dev, client, cap = d.GetId(), None, None
+                    dev, client, cap, vol = d.GetId(), None, None, None
+                    vol = Volume(d)
                     client, cap = _loopback(d)
             except Exception as e:
                 log.warning("screen: no sound capture: %s", e)
         try:
-            pcm += _read(cap) if cap else b""
-        except OSError:
-            dev, client, cap = None, None, None
-        pcm = pcm[-RATE * 4 // 5:]       # не больше 0,2 с запаса: звук не должен отставать от картинки
+            if vol and time.time() - hushed > 0.3:
+                hushed = time.time()
+                HUSH.update(HUB.on_tv(), audio.en, dev, vol)
+            if cap:
+                gains.append(vol.gain())
+                pcm += louder(_read(cap), min(gains))
+        except (OSError, comtypes.COMError):
+            dev, client, cap, vol = None, None, None, None
+        pcm = pcm[-RATE * 8 // 5:]       # не больше 0,2 с запаса: звук не должен отставать от картинки
         due = (HUB.now() - start) * RATE // 1_000_000 - 2 * ASAMPLES
         while sent + ASAMPLES <= due:
-            chunk, pcm = pcm[:ASAMPLES * 4], pcm[ASAMPLES * 4:]
-            f = av.AudioFrame(format="s16", layout="stereo", samples=ASAMPLES)
+            chunk, pcm = pcm[:ASAMPLES * 8], pcm[ASAMPLES * 8:]
+            f = av.AudioFrame(format="flt", layout="stereo", samples=ASAMPLES)
             f.sample_rate, f.pts, f.time_base = RATE, sent, Fraction(1, RATE)
             f.planes[0].update(chunk.ljust(f.planes[0].buffer_size, b"\0"))
             for r in conv.resample(f):
@@ -371,7 +404,7 @@ def main():
 
     def parent():
         sys.stdin.read()
-        os._exit(0)
+        leave()
     threading.Thread(target=parent, daemon=True).start()
     srv = Server(("0.0.0.0", a["port"]), Handler)
     srv.token = a["token"]
@@ -383,6 +416,7 @@ def main():
         ctypes.windll.kernel32.SetThreadExecutionState(3)   # не гасить экран и не засыпать
         time.sleep(5)
     log.info("screen: nobody watches, exit")
+    leave()
 
 
 if __name__ == "__main__":

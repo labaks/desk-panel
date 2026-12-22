@@ -177,6 +177,10 @@ class Panel:
             cv.bind("<Configure>", lambda e, k=key: self.draw_bar(k))
             self.bars[key] = {"row": row, "pct": pct, "reset": reset, "cv": cv, "val": None}
             cl_widgets += [row, name, pct, reset, cv]
+        self.claude_last = {}
+        for w in cl_widgets:
+            w.bind("<Enter>", lambda e: (t := self.claude_tip()) and self.tip.schedule(t, e.widget), add="+")
+            w.bind("<Leave>", lambda e: self.tip.hide(), add="+")
 
         for w in self.drag_widgets + self.server_widgets + [self.mouse_l, self.pad_l, self.audio_cv, self.tools_cv,
                                                              self.weather_cv, self.steam_l] + cl_widgets:
@@ -686,13 +690,13 @@ class Panel:
         self.page.frame.place(x=w, y=0, width=w, height=h)
         r.update_idletasks()
         r.focus_force()
-        self.slide(w, 0, 1, self.page.focus)
+        self.slide(self.frame, self.page.frame, w, 0, 1, self.page.focus)
 
     def close_page(self):
         if not self.page or self.sliding:
             return
         self.root.focus_set()
-        self.slide(self.root.winfo_width(), 1, 0, self.page_closed)
+        self.slide(self.frame, self.page.frame, self.root.winfo_width(), 1, 0, self.page_closed)
 
     def page_closed(self):
         self.page.frame.destroy()
@@ -704,15 +708,16 @@ class Panel:
         self.tools_hot = None
         self.draw_tools()
 
-    def slide(self, w, a, b, done):
-        """Сдвиг из положения a в b (0 — главная, 1 — страница) с замедлением к концу."""
+    def slide(self, left, right, w, a, b, done):
+        """Перелистывание двух рамок шириной w, лежащих рядом: из положения a в b (0 — видна левая,
+        1 — правая) с замедлением к концу. Так открываются страницы и меняются вкладки на них."""
         self.sliding, t0 = True, time.perf_counter()
 
         def step():
             k = min((time.perf_counter() - t0) / SLIDE_S, 1)
             x = round(w * (a + (b - a) * (1 - (1 - k) ** 3)))
-            self.frame.place_configure(x=-x)
-            self.page.frame.place_configure(x=w - x)
+            left.place_configure(x=-x)
+            right.place_configure(x=w - x)
             if k < 1:
                 self.root.after(8, step)
             else:
@@ -886,23 +891,43 @@ class Panel:
 
     # ----- Claude: две полосы загрузки
     def show_claude(self, r):
-        if "error" in r and "session_utilization" not in r:
-            err = str(r["error"])
-            self.claude_err.config(text="✳ Claude: " + ("лимит запросов, жду" if "ate limit" in err else err))
+        self.claude_last = r
+        err, known = str(r.get("error") or ""), "session_utilization" in r
+        if err and not (known and claude.quiet(err)):
+            at = datetime.datetime.fromtimestamp(r.get("next") or time.time()).strftime("%H:%M")
+            self.claude_err.config(text="✳ Claude: " + (f"жду ответа, повтор в {at}" if claude.quiet(err) else err))
             self.claude_err.pack(fill="x")
+        else:
+            self.claude_err.pack_forget()
+        if not known:
             return
-        self.claude_err.pack_forget()
         for key, fmt in (("session", "%H:%M"), ("weekly", "%d.%m %H:%M")):
             b = self.bars[key]
             pct = round(r.get(key + "_utilization", 0) * 100)
             reset = r.get(key + "_reset")
             b["val"] = pct
-            b["pct"].config(text=f"{pct} %", fg=level_color(pct))
+            b["pct"].config(text=f"{pct} %", fg=self.claude_color(pct))
             b["reset"].config(text=("до " + datetime.datetime.fromtimestamp(reset).strftime(fmt)) if reset else "")
             if not b["row"].winfo_ismapped():
                 b["row"].pack(fill="x", pady=(0 if key == "session" else 4, 1))
                 b["cv"].pack(fill="x")
             self.draw_bar(key)
+
+    def claude_color(self, pct):
+        """Старые числа — тусклые, как заряд мыши."""
+        return MUTED if time.time() - self.claude_last.get("ts", 0) > claude.STALE else level_color(pct)
+
+    def claude_tip(self):
+        r = self.claude_last
+        if "ts" not in r:
+            return None
+        hm = lambda t, f="%H:%M": datetime.datetime.fromtimestamp(t).strftime(f)  # noqa: E731
+        rows = [f"{name}: {round(r[k + '_utilization'] * 100)} %" + (f" · сброс {hm(r[k + '_reset'], f)}" if r[k + "_reset"] else "")
+                for k, name, f in (("session", "5 часов", "%H:%M"), ("weekly", "неделя", "%d.%m %H:%M"))]
+        old = f"~данные на {hm(r['ts'])}, следующий запрос в {hm(r['next'])}"
+        if r.get("error"):
+            old += "\nв последний раз сервер не ответил: " + ("слишком частые запросы" if "ate limit" in r["error"] else r["error"])
+        return "✳  Лимиты Claude\n" + "\n".join(rows) + "\n\n" + old
 
     def draw_bar(self, key):
         b = self.bars[key]
@@ -917,7 +942,7 @@ class Panel:
         if fw > 0:
             rf = min(r, fw // 2)
             cv.create_polygon(rr_points(0, 0, max(fw, 2 * rf), H - 1, rf, rf, rf, rf),
-                              fill=level_color(b["val"]), outline="")
+                              fill=self.claude_color(b["val"]), outline="")
 
     def run(self):
         self.root.mainloop()

@@ -1,7 +1,7 @@
 """Карточка «Звук»: устройства вывода (Core Audio) и смена устройства по умолчанию (IPolicyConfig)."""
 import ctypes
-from ctypes import POINTER, Structure, byref, c_ushort, c_void_p
-from ctypes.wintypes import DWORD, LPCWSTR, LPWSTR, UINT
+from ctypes import POINTER, Structure, byref, c_float, c_ushort, c_void_p
+from ctypes.wintypes import BOOL, DWORD, LPCWSTR, LPWSTR, UINT
 
 import comtypes
 from comtypes import COMMETHOD, GUID, HRESULT, IUnknown
@@ -60,6 +60,21 @@ class IMMDeviceEnumerator(IUnknown):
     ]
 
 
+class IAudioEndpointVolume(IUnknown):
+    _iid_ = GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+    _methods_ = [COMMETHOD([], HRESULT, n) for n in (
+        "RegisterControlChangeNotify", "UnregisterControlChangeNotify", "GetChannelCount", "SetMasterVolumeLevel",
+        "SetMasterVolumeLevelScalar")] + [
+        COMMETHOD([], HRESULT, "GetMasterVolumeLevel", (["out"], POINTER(c_float)))] + [
+        COMMETHOD([], HRESULT, n) for n in (
+            "GetMasterVolumeLevelScalar", "SetChannelVolumeLevel", "SetChannelVolumeLevelScalar", "GetChannelVolumeLevel",
+            "GetChannelVolumeLevelScalar")] + [
+        COMMETHOD([], HRESULT, "SetMute", (["in"], BOOL), (["in"], c_void_p)),
+        COMMETHOD([], HRESULT, "GetMute", (["out"], POINTER(BOOL)))] + [
+        COMMETHOD([], HRESULT, n) for n in ("GetVolumeStepInfo", "VolumeStepUp", "VolumeStepDown")] + [
+        COMMETHOD([], HRESULT, "QueryHardwareSupport", (["out"], POINTER(DWORD)))]
+
+
 class IPolicyConfig(IUnknown):
     """Недокументированный интерфейс панели «Звук» Windows (Win7–Win11), как в AudioSwitchWidget."""
     _iid_ = GUID("{F8679F50-850A-41CF-9C72-430F290290C8}")
@@ -98,6 +113,28 @@ def _prop(store, key):
         return None
     finally:
         _ole32.PropVariantClear(byref(pv))
+
+
+class Volume:
+    """Громкость и «без звука» устройства вывода."""
+    MAX_GAIN = 1000
+
+    def __init__(self, device):
+        p = device.Activate(byref(IAudioEndpointVolume._iid_), comtypes.CLSCTX_ALL, None)
+        self.v = ctypes.cast(p, POINTER(IAudioEndpointVolume))
+        hw = self.v.QueryHardwareSupport()
+        # своего регулятора у устройства нет — громкость убавляет сама Windows, и запись звука получает его уже тихим
+        self.soft_volume, self.can_mute = not hw & 1, bool(hw & 2)
+
+    def muted(self):
+        return bool(self.v.GetMute())
+
+    def mute(self, on):
+        self.v.SetMute(on, None)
+
+    def gain(self):
+        """Во сколько раз усилить запись, чтобы она не зависела от громкости компьютера."""
+        return min(10 ** (-self.v.GetMasterVolumeLevel() / 20), self.MAX_GAIN) if self.soft_volume else 1.0
 
 
 class Audio:

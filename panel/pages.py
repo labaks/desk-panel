@@ -9,7 +9,7 @@ import webbrowser
 from tkinter import filedialog
 from tkinter import font as tkfont
 
-from . import clipboard, clock, share
+from . import clipboard, clock, hush, share
 from .common import ACCENT, ACCENT_HOVER, BAD, BG, BTN_ACTIVE, BTN_HOVER, CARD, CLICK_PX, FG, MUTED, OK
 from .ui import TIP_LINE, Box, Pill, Segments, work_area
 
@@ -64,8 +64,14 @@ class Page:
         self.head.pack(fill="x", pady=(0, 6))
         button(self.head, "‹  Назад", panel.close_page).pack(side="left")
         tk.Label(self.head, text=self.title, bg=BG, fg=FG, font=FB).pack(side="left", padx=8)
+        self.cv = None
         self.build()
-        self.cv = tk.Canvas(f, bg=BG, highlightthickness=0, width=10, height=10)
+        if not self.cv:
+            self.list_in(f)
+
+    def list_in(self, parent):
+        """Прокручиваемый список под полями ввода."""
+        self.cv = tk.Canvas(parent, bg=BG, highlightthickness=0, width=10, height=10)
         self.cv.pack(fill="both", expand=True)
         self.body = tk.Frame(self.cv, bg=BG)
         self.win = self.cv.create_window(0, 0, window=self.body, anchor="nw")
@@ -346,8 +352,9 @@ class SharePage(Page):
 
     def build(self):
         self.head.pack_forget()
+        self.frame.config(padx=0)    # вкладки перелистываются от края до края окна, поля — внутри листа
         row = tk.Frame(self.frame, bg=BG)
-        row.pack(fill="x", pady=(0, 6))
+        row.pack(fill="x", padx=8, pady=(0, 6))
         button(row, "‹", self.panel.close_page, font=FB, padx=9, pady=4).pack(side="left", padx=(0, 4))
         self.tabs = {}
         for name, text in self.TABS:
@@ -362,27 +369,58 @@ class SharePage(Page):
             lab.bind("<Leave>", lambda e, w=lab, n=name: w.config(fg=FG if n == self.tab else MUTED))
             for w in (tab, lab, line):
                 on_click(w, lambda n=name: self.open(n))
-        self.top = tk.Frame(self.frame, bg=BG)
-        self.top.pack(fill="x")
-        self.note = tk.Label(self.frame, text="", bg=BG, fg=MUTED, font=FS, anchor="w", justify="left", wraplength=250)
+        self.area = tk.Frame(self.frame, bg=BG)
+        self.area.pack(fill="both", expand=True)
+        self.sheet, self.want = None, None      # лист открытой вкладки; вкладка, нажатая во время перелистывания
         self.st, self.shown = {}, None
         self.tv_busy, self.tv_at, self.files = False, 0, None
-        self.show_note(self.panel.share_note if self.panel.share.ready else
-                       ("error", "Компьютер не подключён: сайт Домбота →\n«Передача» → «Компьютеры»"))
-        self.open(self.tab, first=True)
+        self.said = self.panel.share_note if self.panel.share.ready else \
+            ("error", "Компьютер не подключён: сайт Домбота →\n«Передача» → «Компьютеры»")
+        self.open(self.tab)
 
-    def open(self, name, first=False):
+    def open(self, name):
+        """Открыть вкладку: новый лист выезжает с той стороны, где стоит её название."""
+        old, was = self.sheet, self.tab
+        if old and self.panel.sliding:
+            self.want = name
+            return
+        if old and name == was:
+            return
         SharePage.tab, self.shown = name, None
         for n, (lab, line) in self.tabs.items():
             lab.config(fg=FG if n == name else MUTED)
             line.config(bg=ACCENT if n == name else BG)
-        for c in self.top.winfo_children():
-            c.destroy()
+        self.sheet = s = tk.Frame(self.area, bg=BG, padx=8)
+        self.top = tk.Frame(s, bg=BG)
+        self.top.pack(fill="x")
+        self.note = tk.Label(s, text="", bg=BG, fg=MUTED, font=FS, anchor="w", justify="left", wraplength=250)
+        self.list_in(s)
+        self.show_note(self.said)
         getattr(self, "build_" + name)()
-        if not first:
-            self.refresh()
+        w = self.area.winfo_width()
+        order = [n for n, _ in self.TABS]
+        right = order.index(name) > order.index(was)
+        s.place(x=0 if not old else w if right else -w, y=0, relwidth=1, relheight=1)
+        if not old:
+            return
+        self.refresh()
+        if right:
+            self.panel.slide(old, s, w, 0, 1, lambda: self.opened(old))
+        else:
+            self.panel.slide(s, old, w, 1, 0, lambda: self.opened(old))
+
+    def opened(self, old):
+        old.destroy()
+        self.focus()
+
+    def focus(self):
+        """Перелистывание закончилось: открыть вкладку, которую успели нажать за это время."""
+        name, self.want = self.want, None
+        if name:
+            self.open(name)
 
     def show_note(self, note):
+        self.said = note
         kind, text = note or ("", "")
         self.note.config(text=text, fg={"error": BAD, "done": OK, "screen": OK}.get(kind, MUTED))
         if text:
@@ -430,7 +468,8 @@ class SharePage(Page):
                 self.rows[n].pack(fill="x", pady=(5, 0))
             if not playing:
                 self.live_l.pack(fill="x", pady=(4, 0), **({"before": self.rows[rows[0]]} if rows else {}))
-        self.live_l.config(text=live.get("text", ""), fg=OK if live.get("state") == "on" else MUTED)
+        quiet = "\nКомп молчит, звук идёт на телевизор" if live.get("state") == "on" and hush.ours() else ""
+        self.live_l.config(text=live.get("text", "") + quiet, fg=OK if live.get("state") == "on" else MUTED)
         sub = f"Громкость {st['volume']} %" + (" · без звука" if st.get("muted") else "") if ok else ""
         if not ok:
             now = st.get("error", "…")
@@ -545,7 +584,7 @@ class SharePage(Page):
 
     # ----- устройства
     def build_devs(self):
-        tk.Frame(self.top, bg=BG, height=1).pack()   # пустая рамка сама не сжимается
+        """Только список."""
 
     def switch(self, parent, options, now, cmd):
         """Переключатель: варианты встык, выбранный подсвечен."""
