@@ -20,19 +20,21 @@ from ctypes import Structure, byref
 from ctypes.wintypes import DWORD
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from panel import claude, gamepad, mouse, server, steam, weather  # noqa: E402
+from panel import claude, clipboard, clock, gamepad, mouse, pages, server, steam, weather  # noqa: E402
 from panel.audio import ICON_CHOICES, Audio  # noqa: E402
 from panel.common import (AUDIO_BG, AUDIO_H, AUDIO_LINE, AUDIO_R, BAD, BAR_H, BAR_TRACK, BG,  # noqa: E402
-                          BTN_ACTIVE, BTN_HOVER, CARD, FG, GAP, ICON_FONT, MUTED, OK, RADIUS,
+                          BTN_ACTIVE, BTN_HOVER, CARD, CLICK_PX, FG, GAP, ICON_FONT, MUTED, OK, RADIUS,
                           charge_color, level_color, load_panel, log, save_panel, setup_log)
 from panel.ui import Card, Tip, rr_points  # noqa: E402
 
 SECTIONS = [("server", "Сервер"), ("audio", "Звук"), ("mouse", "Мышь"), ("pad", "Геймпад"),
-            ("weather", "Погода"), ("steam", "Загрузки Steam"), ("claude", "Claude")]
+            ("tools", "Таймер, будильник, буфер"), ("weather", "Погода"), ("steam", "Загрузки Steam"), ("claude", "Claude")]
 # строки из нескольких карточек: первая тянется, остальные прижаты вправо (в порядке справа налево)
 ROWS = (("audio", "mouse", "pad"), ("weather", "steam"))
 MOUSE_STALE_H = 24  # мышь шлёт заряд только при событиях: отчёт старше — цифра тусклая
 WEATHER_H, WEATHER_CELL, WEATHER_GAP = 56, 36, 4  # погода: высота мини-карточек, их мин. ширина, промежуток
+TOOLS_H = 28  # строка кнопок: таймер, будильник, буфер обмена
+PAGE_MIN, SLIDE_S = (271, 300), 0.22  # страница не меньше этого (если разделов мало); время слайда
 WEATHER_FIRST = 14  # насколько первая мини-карточка шире остальных
 
 
@@ -58,7 +60,10 @@ class Panel:
         self.root.report_callback_exception = lambda *a: log.error("tk callback", exc_info=a)
 
         self.frame = tk.Frame(self.root, bg=BG, padx=8, pady=8)
-        self.frame.pack()
+        # place, а не pack: для слайда рамку надо двигать, а смена раскладки на миг гасит карточки
+        self.page = None
+        self.frame.place(x=0, y=0)
+        self.frame.bind("<Configure>", lambda e: self.fit_window())
         self.cards = []
         self.drag_widgets = [self.root, self.frame]
 
@@ -70,8 +75,8 @@ class Panel:
         tk.Label(top, text="🖥 Сервер", bg=CARD, fg=FG, font=("Segoe UI", 10, "bold")).pack(side="left")
         self.dot = tk.Label(top, text="●", bg=CARD, fg=MUTED, font=("Segoe UI", 10))
         self.dot.pack(side="right")
-        self.l1 = tk.Label(s, text="…", bg=CARD, fg=FG, font=("Segoe UI", 11), anchor="w", justify="left")
-        self.l1.pack(fill="x", pady=(1, 0))
+        self.l1 = tk.Label(top, text="…", bg=CARD, fg=FG, font=("Segoe UI", 10))
+        self.l1.pack(side="right", padx=(0, 6))
         self.l2 = tk.Label(s, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 9), anchor="w", justify="left")
         self.l2.pack(fill="x")
         self.l3 = tk.Label(s, text="", bg=CARD, fg=BAD, font=("Segoe UI", 9), anchor="w", justify="left",
@@ -119,6 +124,19 @@ class Panel:
             w.bind("<Enter>", lambda e: self.pads and self.tip.schedule(self.pad_tip(), self.pad_l), add="+")
             w.bind("<Leave>", lambda e: self.tip.hide(), add="+")
 
+        # --- таймер, будильник, буфер обмена: кнопки, страницы — panel/pages.py
+        s = self.section("tools", card=False)
+        self.tools_cv = tk.Canvas(s, height=TOOLS_H, width=60, bg=BG, highlightthickness=0, cursor="hand2")
+        self.tools_cv.pack(fill="x")
+        self.tools_cv.bind("<Configure>", lambda e: self.draw_tools())
+        self.tools_cv.bind("<Motion>", self.tools_hover)
+        self.tools_cv.bind("<Leave>", lambda e: self.tools_hover(None))
+        self.clocks, self.clips = clock.Clocks(), clipboard.Clips()
+        self.ring = pages.Ring(self)
+        self.sliding, self.tools_hot, self.tools_sig = False, None, None
+        self.root.bind("<Escape>", lambda e: self.close_page())
+        self.root.bind("<MouseWheel>", lambda e: self.page and self.page.wheel(e))
+
         # --- погода и загрузки Steam — вторая строка (Steam видна только во время загрузки)
         self.row_ws = tk.Frame(self.frame, bg=BG)
         self.drag_widgets.append(self.row_ws)
@@ -141,7 +159,8 @@ class Panel:
         # --- Claude
         s = self.section("claude")
         self.claude_l = tk.Label(s, bg=CARD)  # заголовка нет — подписи в строках полос
-        self.claude_err = tk.Label(s, text="✳ Claude …", bg=CARD, fg=MUTED, font=("Segoe UI", 9), anchor="w")
+        self.claude_err = tk.Label(s, text="✳ Claude …", bg=CARD, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                                   width=30)  # длинная ошибка не растягивает окно
         self.claude_err.pack(fill="x")
         self.bars = {}
         cl_widgets = [self.claude_l, self.claude_err]
@@ -158,9 +177,9 @@ class Panel:
             self.bars[key] = {"row": row, "pct": pct, "reset": reset, "cv": cv, "val": None}
             cl_widgets += [row, name, pct, reset, cv]
 
-        for w in self.drag_widgets + self.server_widgets + [self.mouse_l, self.pad_l, self.audio_cv,
+        for w in self.drag_widgets + self.server_widgets + [self.mouse_l, self.pad_l, self.audio_cv, self.tools_cv,
                                                              self.weather_cv, self.steam_l] + cl_widgets:
-            click = {self.audio_cv: self.audio_click, self.steam_l: self.open_steam,
+            click = {self.audio_cv: self.audio_click, self.tools_cv: self.tools_click, self.steam_l: self.open_steam,
                      self.weather_cv: self.weather_toggle}.get(w)
             self.bind_drag(w, click=click)
         self.layout()
@@ -177,6 +196,8 @@ class Panel:
         self.poll()
         self.audio_tick()
         self.mouse_tick()
+        self.clock_tick()
+        self.clip_tick()
 
     # ----- разметка
     def section(self, key, parent=None, card=True, height=None):
@@ -225,6 +246,12 @@ class Panel:
         for i, f in enumerate(blocks):
             f.pack(fill="x", pady=(GAP if i else 0, 0))
 
+    def fit_window(self):
+        """Окно по размеру содержимого (пока открыта страница, размер закреплён)."""
+        w, h = self.frame.winfo_reqwidth(), self.frame.winfo_reqheight()
+        if not self.page and w > 10:
+            self.root.geometry(f"{w}x{h}")
+
     # ----- скруглённые углы окна (регион окна; Windows 10 сама не скругляет)
     def round_corners(self, e=None):
         if e is not None and e.widget is not self.root:
@@ -260,7 +287,7 @@ class Panel:
         self.tip.hide()
 
     def drag(self, e):
-        if not self.moved and abs(e.x_root - self.px) < 4 and abs(e.y_root - self.py) < 4:
+        if not self.moved and abs(e.x_root - self.px) < CLICK_PX and abs(e.y_root - self.py) < CLICK_PX:
             return
         self.moved = True
         self.root.geometry(f"+{e.x_root - self.dx}+{e.y_root - self.dy}")
@@ -268,6 +295,7 @@ class Panel:
     def release(self, e, click):
         if self.moved:
             self.pc["pos"] = [self.root.winfo_x(), self.root.winfo_y()]
+            self.main_pos = tuple(self.pc["pos"])
             save_panel(self.pc)
         elif click:
             click()
@@ -442,7 +470,7 @@ class Panel:
                 b = s.get("battery")
                 self.dot.config(fg=OK if s["ok"] else BAD)
                 if b:
-                    self.l1.config(text=f"🔋 {b['capacity']} %   🌡 {b['temp'] / 10:.1f} °C")
+                    self.l1.config(text=f"🔋 {b['capacity']} %  🌡 {b['temp'] / 10:.1f}°")
                     summ = s.get("summary", {})
                     self.l2.config(text=f"{summ.get('charge', '')} · ⏱ {summ.get('uptime', '')}\n"
                                         f"🧠 память {s.get('mem_used_pct', '?')} % · "
@@ -592,6 +620,124 @@ class Panel:
             out.insert(0, head)
         return "\n\n".join(out)
 
+    # ----- таймер, будильник, буфер обмена
+    TOOLS = (("\uE916", pages.TimerPage), ("\uEA8F", pages.AlarmPage), ("\uE77F", pages.ClipPage))
+
+    def draw_tools(self):
+        """Три кнопки в одной рамке; у идущего таймера — остаток, у будильника — ближайшее время."""
+        cv, W, H, r = self.tools_cv, self.tools_cv.winfo_width(), TOOLS_H, AUDIO_R
+        t, a = self.clocks.nearest_timer(), self.clocks.nearest_alarm()
+        texts = (clock.fmt_left(self.clocks.left(t)) if t else "", a["time"] if a else "", "")
+        sig = (W, texts, bool(t and "left" in t), self.tools_hot)
+        if W < 10 or sig == self.tools_sig:
+            return
+        self.tools_sig = sig
+        cv.delete("all")
+        cv.create_polygon(rr_points(0, 0, W - 1, H - 1, r, r, r, r), fill=AUDIO_BG, outline="")
+        for i, (glyph, _) in enumerate(self.TOOLS):
+            x1, x2 = round(i * W / 3), round((i + 1) * W / 3) - 1
+            if i == self.tools_hot:
+                rl, rr = (r if i == 0 else 0), (r if i == 2 else 0)
+                cv.create_polygon(rr_points(x1, 0, x2, H - 1, rl, rr, rr, rl), fill=BTN_HOVER, outline="")
+            if i:
+                cv.create_line(x1, 0, x1, H, fill=AUDIO_LINE)
+            cx = (x1 + x2) / 2
+            if texts[i]:
+                paused = i == 0 and "left" in t
+                cv.create_text(x1 + 18, H / 2, text=glyph, font=(ICON_FONT[0], 11), fill=MUTED if paused else OK)
+                cv.create_text(x1 + 30, H / 2, text=texts[i], anchor="w", font=("Segoe UI", 9, "bold"),
+                               fill=MUTED if paused else FG)
+            else:
+                cv.create_text(cx, H / 2, text=glyph, font=(ICON_FONT[0], 11), fill=FG)
+
+    def tools_seg(self, x):
+        return min(max(int(x * 3 / max(self.tools_cv.winfo_width(), 1)), 0), 2)
+
+    def tools_hover(self, e):
+        i = self.tools_seg(e.x) if e is not None else None
+        if i != self.tools_hot:
+            self.tools_hot = i
+            self.draw_tools()
+            self.tip.hide()
+            if i is not None and not self.sliding:
+                self.tip.schedule((pages.now_hint(self.clocks) + ("Буфер обмена: последние тексты",))[i], self.tools_cv)
+
+    def tools_click(self):
+        self.open_page(self.TOOLS[self.tools_seg(self.press_x)][1])
+
+    # ----- страницы: выезжают справа в том же окне, «Назад» — обратно
+    def open_page(self, cls):
+        if self.page or self.sliding:
+            return
+        self.tip.hide()
+        r = self.root
+        w, h = max(r.winfo_width(), PAGE_MIN[0]), max(r.winfo_height(), PAGE_MIN[1])
+        self.main_pos = (r.winfo_x(), r.winfo_y())
+        self.page = cls(self)
+        # на время страницы размер окна закреплён, а содержимое ставится по координатам
+        r.geometry(f"{w}x{h}")
+        self.frame.place_configure(width=w)
+        self.page.frame.place(x=w, y=0, width=w, height=h)
+        r.update_idletasks()
+        r.focus_force()
+        self.slide(w, 0, 1, self.page.focus)
+
+    def close_page(self):
+        if not self.page or self.sliding:
+            return
+        self.root.focus_set()
+        self.slide(self.root.winfo_width(), 1, 0, self.page_closed)
+
+    def page_closed(self):
+        self.page.frame.destroy()
+        self.page = None
+        self.frame.place_configure(x=0, width="")
+        self.fit_window()  # размер снова по содержимому
+        if self.main_pos != (self.root.winfo_x(), self.root.winfo_y()):  # окно подрастало под страницу
+            self.root.geometry("+%d+%d" % self.main_pos)
+        self.tools_hot = None
+        self.draw_tools()
+
+    def slide(self, w, a, b, done):
+        """Сдвиг из положения a в b (0 — главная, 1 — страница) с замедлением к концу."""
+        self.sliding, t0 = True, time.perf_counter()
+
+        def step():
+            k = min((time.perf_counter() - t0) / SLIDE_S, 1)
+            x = round(w * (a + (b - a) * (1 - (1 - k) ** 3)))
+            self.frame.place_configure(x=-x)
+            self.page.frame.place_configure(x=w - x)
+            if k < 1:
+                self.root.after(8, step)
+            else:
+                self.sliding = False
+                done()
+        step()
+
+    def clock_tick(self):
+        try:
+            events = self.clocks.due()
+            if events:
+                self.ring.add(events)
+            self.draw_tools()
+            if self.page:
+                if events and not isinstance(self.page, pages.ClipPage):
+                    self.page.refresh()
+                self.page.tick()
+        except Exception:
+            log.exception("clock tick")
+        self.root.after(500, self.clock_tick)
+
+    def clip_tick(self):
+        try:
+            # раздел скрыт — буфер не читаем совсем
+            if "tools" not in self.pc.get("hidden_sections", []) and self.clips.poll() \
+                    and isinstance(self.page, pages.ClipPage):
+                self.page.refresh()
+        except Exception:
+            log.exception("clipboard")
+        self.root.after(500, self.clip_tick)
+
     # ----- погода
     def weather_place(self):
         w = self.pc.get("weather") or {}
@@ -717,7 +863,8 @@ class Panel:
     # ----- Claude: две полосы загрузки
     def show_claude(self, r):
         if "error" in r and "session_utilization" not in r:
-            self.claude_err.config(text="✳ Claude: " + str(r["error"])[:40])
+            err = str(r["error"])
+            self.claude_err.config(text="✳ Claude: " + ("лимит запросов, жду" if "ate limit" in err else err))
             self.claude_err.pack(fill="x")
             return
         self.claude_err.pack_forget()

@@ -16,6 +16,7 @@ log = logging.getLogger("widget")
 BG, FG, MUTED, OK, BAD, WARN = "#1e2125", "#e8e6e3", "#9aa0a6", "#4ade80", "#f87171", "#fbbf24"
 BTN_HOVER, BTN_ACTIVE = "#33383e", "#e8e6e3"
 ICON_FONT = ("Segoe MDL2 Assets", 13)
+CLICK_PX = 8                     # сдвиг мыши меньше этого — клик, больше — перетаскивание
 RADIUS = 14                      # углы панели
 GAP = 6                          # промежуток между карточками
 AUDIO_H, AUDIO_R = 34, 10         # строка звука/мыши/геймпада: высота, скругление рамки
@@ -35,23 +36,31 @@ def setup_log(tag):
                                                exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
 
 
-def load_panel():
+def load_json(path):
     try:
-        with open(PANEL_CFG, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
-def save_panel(cfg):
+def save_json(path, data):
     try:
         os.makedirs(CFG_DIR, exist_ok=True)
-        tmp = PANEL_CFG + ".tmp"
+        tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, PANEL_CFG)
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
     except OSError:
-        log.exception("save panel.json")
+        log.exception("save %s", path)
+
+
+def load_panel():
+    return load_json(PANEL_CFG)
+
+
+def save_panel(cfg):
+    save_json(PANEL_CFG, cfg)
 
 
 def level_color(pct):
