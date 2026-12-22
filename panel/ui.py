@@ -1,11 +1,12 @@
-"""Общие элементы окна: скруглённая карточка, подсказка, скруглённый прямоугольник."""
+"""Общие элементы окна: скруглённые карточка, рамка, кнопка и переключатель, подсказка."""
 import ctypes
 import math
 import tkinter as tk
 
-from .common import BG, CARD, CARD_PAD, CARD_R, FG, MUTED
+from .common import BG, BTN_HOVER, CARD, CARD_PAD, CARD_R, FG, MUTED
 
 TIP_BG, TIP_LINE = "#2b2f34", "#41464d"
+
 
 class Card(tk.Canvas):
     """Скруглённая карточка: холст с фоном-многоугольником и рамкой body внутри.
@@ -45,6 +46,117 @@ class Card(tk.Canvas):
         self.create_polygon(rr_points(0, 0, w - 1, h - 1, CARD_R, CARD_R, CARD_R, CARD_R),
                             fill=CARD, outline="", tags="bg")
         self.tag_lower("bg")
+
+
+class Box(tk.Frame):
+    """Скруглённая рамка для строк списка и полей ввода: обычная рамка (размер — по содержимому),
+    под которой лежит холст с фоном."""
+
+    def __init__(self, parent, pad=(8, 4), line=""):
+        super().__init__(parent, bg=CARD, padx=pad[0], pady=pad[1])
+        self.line = line
+        self.cv = tk.Canvas(self, bg=parent.cget("bg"), highlightthickness=0, width=1, height=1)
+        self.cv.place(x=0, y=0, relwidth=1, relheight=1, bordermode="ignore")
+        self.cv.bind("<Configure>", lambda e: self.draw(e.width, e.height))
+
+    def draw(self, w, h):
+        self.cv.delete("all")
+        r = min(CARD_R, h // 2)
+        self.cv.create_polygon(rr_points(0, 0, w - 1, h - 1, r, r, r, r), fill=CARD, outline=self.line, tags="bg")
+
+    def outline(self, color):
+        self.line = color
+        self.cv.itemconfig("bg", outline=color)
+
+
+class Pill(tk.Canvas):
+    """Скруглённая кнопка: подпись и, если задан, значок над ней. Размер — по тексту, тянется за родителем."""
+
+    def __init__(self, parent, text, font, bg=CARD, fg=FG, hover=BTN_HOVER, padx=8, pady=3, icon=""):
+        super().__init__(parent, bg=parent.cget("bg"), highlightthickness=0, width=1, height=1, cursor="hand2")
+        self.look, self.pad, self.hot = {"text": text, "icon": icon, "bg": bg, "fg": fg, "hover": hover}, (padx, pady), False
+        self.create_text(0, 0, text=icon, font=("Segoe UI", 15), tags="icon")
+        self.create_text(0, 0, text=text, font=font, tags="text")
+        self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<Enter>", lambda e: self.over(True))
+        self.bind("<Leave>", lambda e: self.over(False))
+        self.measure()
+
+    def put(self, **look):
+        """Сменить подпись, значок или цвета."""
+        if any(self.look[k] != v for k, v in look.items()):
+            self.look.update(look)
+            self.measure()
+
+    def over(self, on):
+        self.hot = on
+        self.draw()
+
+    def height_of(self, tag):
+        if not self.look[tag]:
+            return 0
+        x1, y1, x2, y2 = self.bbox(tag)
+        return y2 - y1
+
+    def measure(self):
+        for tag in ("icon", "text"):
+            self.itemconfig(tag, text=self.look[tag], fill=self.look["fg"])
+        self.hi, self.ht = self.height_of("icon"), self.height_of("text")
+        w = max(self.bbox(t)[2] - self.bbox(t)[0] for t in ("icon", "text") if self.look[t])
+        self.config(width=w + 2 * self.pad[0], height=self.hi + self.ht + 2 * self.pad[1])
+        self.draw()
+
+    def draw(self):
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 4 or h < 4:           # ещё не показана — нарисуется по <Configure>
+            return
+        self.delete("bg")
+        r = min(CARD_R, h // 2, w // 2)
+        self.create_polygon(rr_points(0, 0, w - 1, h - 1, r, r, r, r), fill=self.look["hover" if self.hot else "bg"],
+                            outline="", tags="bg")
+        self.tag_lower("bg")
+        top = (h - self.hi - self.ht) / 2
+        self.coords("icon", w / 2, top + self.hi / 2)
+        self.coords("text", w / 2, top + self.hi + self.ht / 2)
+
+
+class Segments(tk.Canvas):
+    """Переключатель: варианты (значение, подпись, цвет выбранного) встык в одной скруглённой рамке."""
+
+    def __init__(self, parent, options, now, font, height=26):
+        super().__init__(parent, bg=parent.cget("bg"), highlightthickness=0, width=1, height=height, cursor="hand2")
+        self.options, self.now, self.font, self.hot = options, now, font, None
+        self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<Motion>", lambda e: self.over(self.at(e.x)))
+        self.bind("<Leave>", lambda e: self.over(None))
+
+    def at(self, x):
+        """Значение варианта под точкой x."""
+        n = len(self.options)
+        return self.options[max(0, min(int(x * n / max(self.winfo_width(), 1)), n - 1))][0]
+
+    def over(self, value):
+        if value != self.hot:
+            self.hot = value
+            self.draw()
+
+    def draw(self):
+        w, h, n = self.winfo_width(), self.winfo_height(), len(self.options)
+        if w < 4:
+            return
+        self.delete("all")
+        r = min(CARD_R, h // 2)
+        self.create_polygon(rr_points(0, 0, w - 1, h - 1, r, r, r, r), fill=BG, outline="")
+        for i, (value, text, color) in enumerate(self.options):
+            x1, x2 = round(i * w / n), round((i + 1) * w / n) - 1
+            on = value == self.now
+            if on or value == self.hot:
+                left, right = r if i == 0 else 0, r if i == n - 1 else 0
+                self.create_polygon(rr_points(x1, 0, x2, h - 1, left, right, right, left), fill=color if on else BTN_HOVER,
+                                    outline="")
+            if i:
+                self.create_line(x1, 0, x1, h, fill=TIP_LINE)
+            self.create_text((x1 + x2) / 2, h / 2, text=text, font=self.font, fill="#ffffff" if on else MUTED)
 
 
 class Tip:

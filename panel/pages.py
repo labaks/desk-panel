@@ -11,9 +11,11 @@ from tkinter import font as tkfont
 
 from . import clipboard, clock, share
 from .common import ACCENT, ACCENT_HOVER, BAD, BG, BTN_ACTIVE, BTN_HOVER, CARD, CLICK_PX, FG, MUTED, OK
-from .ui import TIP_LINE, work_area
+from .ui import TIP_LINE, Box, Pill, Segments, work_area
 
 F, FB, FS, FBIG = ("Segoe UI", 10), ("Segoe UI", 10, "bold"), ("Segoe UI", 9), ("Segoe UI", 14, "bold")
+STOP = "#b3261e"                 # «Закончить трансляцию»
+HOVER = {ACCENT: ACCENT_HOVER, STOP: "#c9352c", BTN_ACTIVE: "#ffffff"}   # у остальных кнопок — BTN_HOVER
 
 
 def on_click(w, cmd):
@@ -31,16 +33,19 @@ def on_click(w, cmd):
 
 
 def button(parent, text, cmd, bg=CARD, fg=FG, font=F, padx=8, pady=3):
-    b = tk.Label(parent, text=text, bg=bg, fg=fg, font=font, padx=padx, pady=pady, cursor="hand2")
-    b.bind("<Enter>", lambda e: b.config(bg=BTN_HOVER if bg != BTN_ACTIVE else bg))
-    b.bind("<Leave>", lambda e: b.config(bg=bg))
+    b = Pill(parent, text, font, bg, fg, HOVER.get(bg, BTN_HOVER), padx, pady)
     on_click(b, cmd)
     return b
 
 
 def entry(parent, width, on_enter, on_esc):
-    e = tk.Entry(parent, width=width, bg=CARD, fg=FG, insertbackground=FG, relief="flat", font=F,
-                 highlightthickness=1, highlightbackground=TIP_LINE, highlightcolor=MUTED)
+    """Поле ввода в скруглённой рамке; размещать e.box."""
+    box = Box(parent, pad=(7, 4), line=TIP_LINE)
+    e = tk.Entry(box, width=width, bg=CARD, fg=FG, insertbackground=FG, relief="flat", bd=0, font=F, highlightthickness=0)
+    e.box = box
+    e.pack(fill="x", expand=True)
+    e.bind("<FocusIn>", lambda ev: box.outline(MUTED))
+    e.bind("<FocusOut>", lambda ev: box.outline(TIP_LINE))
     e.bind("<Return>", lambda ev: on_enter())
     e.bind("<Escape>", lambda ev: on_esc())
     e.bindtags((str(e), "Entry", "all"))  # без привязок окна: выделение текста мышью не должно его таскать
@@ -128,10 +133,10 @@ class TimerPage(Page):
         row = tk.Frame(self.frame, bg=BG)
         row.pack(fill="x", pady=(6, 0))
         self.e_time = entry(row, 8, self.add, self.panel.close_page)
-        self.e_time.pack(side="left", ipady=3)
+        self.e_time.box.pack(side="left")
         self.e_label = entry(row, 5, self.add, self.panel.close_page)
-        self.e_label.pack(side="left", ipady=3, padx=4, fill="x", expand=True)
-        button(row, "Пуск", self.add, bg=BTN_ACTIVE, fg=BG).pack(side="right")
+        self.e_label.box.pack(side="left", padx=4, fill="x", expand=True)
+        button(row, "Пуск", self.add, bg=BTN_ACTIVE, fg=BG).pack(side="right", fill="y")
         self.hint = tk.Label(self.frame, text=self.HINT, bg=BG, fg=MUTED, font=FS)
         self.hint.pack(anchor="w", pady=(2, 4))
 
@@ -159,7 +164,7 @@ class TimerPage(Page):
         if not c.timers:
             self.empty("Таймеров нет")
         for t in sorted(c.timers, key=c.left):
-            row = tk.Frame(self.body, bg=CARD, padx=8, pady=4)
+            row = Box(self.body)
             row.pack(fill="x", pady=(0, 4))
             lab = tk.Label(row, text="", bg=CARD, font=FBIG)
             lab.pack(side="left")
@@ -188,19 +193,18 @@ class AlarmPage(Page):
         row = tk.Frame(self.frame, bg=BG)
         row.pack(fill="x")
         self.e_time = entry(row, 6, self.add, self.panel.close_page)
-        self.e_time.pack(side="left", ipady=3)
+        self.e_time.box.pack(side="left")
         self.e_label = entry(row, 5, self.add, self.panel.close_page)
-        self.e_label.pack(side="left", ipady=3, padx=4, fill="x", expand=True)
-        button(row, "Добавить", self.add, bg=BTN_ACTIVE, fg=BG).pack(side="right")
+        self.e_label.box.pack(side="left", padx=4, fill="x", expand=True)
+        button(row, "Добавить", self.add, bg=BTN_ACTIVE, fg=BG).pack(side="right", fill="y")
         self.hint = tk.Label(self.frame, text="", bg=BG, fg=MUTED, font=FS)
         self.hint.pack(anchor="w", pady=(2, 4))
         row = tk.Frame(self.frame, bg=BG)
         row.pack(fill="x", pady=(0, 4))
         self.chips = []
         for i, d in enumerate(clock.DAYS):
-            b = tk.Label(row, text=d, bg=CARD, fg=MUTED, font=FS, width=2, pady=3, cursor="hand2")
+            b = button(row, d, lambda i=i: self.toggle_day(i), fg=MUTED, font=FS, padx=4)
             b.pack(side="left", padx=(0, 3), fill="x", expand=True)
-            on_click(b, lambda i=i: self.toggle_day(i))
             self.chips.append(b)
         self.show_hint()
 
@@ -212,7 +216,8 @@ class AlarmPage(Page):
 
     def toggle_day(self, i):
         self.days ^= {i}
-        self.chips[i].config(bg=BTN_ACTIVE if i in self.days else CARD, fg=BG if i in self.days else MUTED)
+        on = i in self.days
+        self.chips[i].put(bg=BTN_ACTIVE if on else CARD, fg=BG if on else MUTED, hover=HOVER[BTN_ACTIVE] if on else BTN_HOVER)
         self.show_hint()
 
     def add(self):
@@ -233,7 +238,7 @@ class AlarmPage(Page):
         if not c.alarms:
             self.empty("Будильников нет")
         for a in c.alarms:
-            row = tk.Frame(self.body, bg=CARD, padx=8, pady=4)
+            row = Box(self.body)
             row.pack(fill="x", pady=(0, 4))
             tk.Label(row, text=a["time"], bg=CARD, fg=FG if a["on"] else MUTED, font=FBIG).pack(side="left")
             button(row, "✕", lambda a=a: self.act(c.remove, a), fg=MUTED, padx=5).pack(side="right")
@@ -271,7 +276,7 @@ class ClipPage(Page):
             self.row(self.body, c)
 
     def row(self, parent, c):
-        row = tk.Frame(parent, bg=CARD, padx=8, pady=4)
+        row = Box(parent)
         row.pack(fill="x", pady=(0, 4))
         room = (self.width or 255) - 76
         side = tk.Frame(row, bg=CARD)
@@ -315,21 +320,10 @@ class ClipPage(Page):
 
 def big(parent, icon, text, cmd, main=False, pad=5):
     """Крупная кнопка: значок и под ним подпись."""
-    bg, fg = (ACCENT, "#ffffff") if main else (CARD, FG)
-    f = tk.Frame(parent, bg=bg, pady=pad, cursor="hand2")
-    f.icon = tk.Label(f, text=icon, bg=bg, fg=fg, font=("Segoe UI", 15), pady=0)
-    f.icon.pack()
-    f.text = tk.Label(f, text=text, bg=bg, fg=fg, font=FS, pady=0)
-    f.text.pack()
-
-    def paint(color):
-        for w in (f, f.icon, f.text):
-            w.config(bg=color)
-    f.bind("<Enter>", lambda e: paint(ACCENT_HOVER if main else BTN_HOVER))
-    f.bind("<Leave>", lambda e: paint(bg))
-    for w in (f, f.icon, f.text):
-        on_click(w, cmd)
-    return f
+    bg = ACCENT if main else CARD
+    b = Pill(parent, text, FS, bg, "#ffffff" if main else FG, HOVER.get(bg, BTN_HOVER), 4, pad, icon=icon)
+    on_click(b, cmd)
+    return b
 
 
 def in_row(parent, *buttons):
@@ -357,9 +351,17 @@ class SharePage(Page):
         button(row, "‹", self.panel.close_page, font=FB, padx=9, pady=4).pack(side="left", padx=(0, 4))
         self.tabs = {}
         for name, text in self.TABS:
-            self.tabs[name] = b = tk.Label(row, text=text, font=FS, pady=5, cursor="hand2")
-            b.pack(side="left", fill="x", expand=True)
-            on_click(b, lambda n=name: self.open(n))
+            tab = tk.Frame(row, bg=BG, cursor="hand2")
+            tab.pack(side="left", fill="x", expand=True)
+            lab = tk.Label(tab, text=text, bg=BG, font=FS, pady=4, cursor="hand2")
+            lab.pack(fill="x")
+            line = tk.Frame(tab, bg=BG, height=2)    # подчёркивание открытой вкладки
+            line.pack(fill="x", padx=4)
+            self.tabs[name] = lab, line
+            lab.bind("<Enter>", lambda e, w=lab: w.config(fg=FG))
+            lab.bind("<Leave>", lambda e, w=lab, n=name: w.config(fg=FG if n == self.tab else MUTED))
+            for w in (tab, lab, line):
+                on_click(w, lambda n=name: self.open(n))
         self.top = tk.Frame(self.frame, bg=BG)
         self.top.pack(fill="x")
         self.note = tk.Label(self.frame, text="", bg=BG, fg=MUTED, font=FS, anchor="w", justify="left", wraplength=250)
@@ -371,8 +373,9 @@ class SharePage(Page):
 
     def open(self, name, first=False):
         SharePage.tab, self.shown = name, None
-        for n, b in self.tabs.items():
-            b.config(bg=BTN_HOVER if n == name else BG, fg=FG if n == name else MUTED)
+        for n, (lab, line) in self.tabs.items():
+            lab.config(fg=FG if n == name else MUTED)
+            line.config(bg=ACCENT if n == name else BG)
         for c in self.top.winfo_children():
             c.destroy()
         getattr(self, "build_" + name)()
@@ -397,7 +400,7 @@ class SharePage(Page):
         self.sub_l.pack(fill="x")
         self.live_l = tk.Label(self.top, text="", bg=BG, fg=MUTED, font=FS, anchor="w", justify="left", wraplength=250)
         self.rows = {n: tk.Frame(self.top, bg=BG) for n in ("start", "end", "onair", "play", "vol", "link", "stop")}
-        for n, text, color, what in (("start", "▶  Начать трансляцию", ACCENT, "start"), ("end", "⏹  Закончить трансляцию", "#b3261e", "stop")):
+        for n, text, color, what in (("start", "▶  Начать трансляцию", ACCENT, "start"), ("end", "⏹  Закончить трансляцию", STOP, "stop")):
             button(self.rows[n], text, lambda w=what: self.cast(w), bg=color, fg="#ffffff", font=FB, pady=9).pack(fill="x")
         button(self.rows["onair"], "📺  Вернуть на телевизор", lambda: self.cast("show"), pady=4).pack(fill="x")
         self.play_b = big(self.rows["play"], "⏸", "Пауза", lambda: self.tv(cmd="toggle"), main=True)
@@ -446,9 +449,8 @@ class SharePage(Page):
         w = (self.width or 255) - 4
         self.now_l.config(text=cut(now, FB, w))
         self.sub_l.config(text=cut(sub, FS, w))
-        self.play_b.icon.config(text="▶" if state == "paused" else "⏸")
-        self.play_b.text.config(text="Дальше" if state == "paused" else "Пауза")
-        self.mute_b.text.config(text="Вернуть звук" if st.get("muted") else "Без звука")
+        self.play_b.put(icon="▶" if state == "paused" else "⏸", text="Дальше" if state == "paused" else "Пауза")
+        self.mute_b.put(text="Вернуть звук" if st.get("muted") else "Без звука")
 
     def cast(self, what):
         self.show_note(("busy", {"start": "Начинаю…", "stop": "Заканчиваю…"}.get(what, "Открываю на телевизоре…")))
@@ -526,7 +528,7 @@ class SharePage(Page):
         if not self.files:
             self.empty("Пришли файл боту или «Поделиться» →\nДомбот — он появится здесь.")
         for path, at in self.files:
-            row = tk.Frame(self.body, bg=CARD, padx=8, pady=3)
+            row = Box(self.body, pad=(8, 3))
             row.pack(fill="x", pady=(0, 4))
             button(row, "📂", lambda p=path: share.show_in_folder(p), fg=MUTED, font=FS, padx=3, pady=0).pack(side="right")
             if path.lower().endswith(share.MEDIA):
@@ -547,23 +549,22 @@ class SharePage(Page):
 
     def switch(self, parent, options, now, cmd):
         """Переключатель: варианты встык, выбранный подсвечен."""
-        row = tk.Frame(parent, bg=TIP_LINE, padx=1, pady=1)
-        row.pack(fill="x", pady=(4, 0))
-        for i, (value, text) in enumerate(options):
-            on = value == now
-            color = {"host": ACCENT, "client": "#2f6b45"}.get(value, "#4a5058") if on else BG
-            b = tk.Label(row, text=text, bg=color, fg="#ffffff" if on else MUTED, font=FS, pady=4, cursor="hand2")
-            b.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 1, 0))
-            row.columnconfigure(i, weight=1, uniform="s")
-            if not on:
-                on_click(b, lambda v=value: cmd(v))
+        colors = {"host": ACCENT, "client": "#2f6b45"}
+        w = Segments(parent, [(v, t, colors.get(v, "#4a5058")) for v, t in options], now, FS)
+        w.pack(fill="x", pady=(4, 0))
+
+        def click():
+            value = w.at(w._at[0] - w.winfo_rootx())
+            if value != now:
+                cmd(value)
+        on_click(w, click)
 
     def fill_devs(self):
         devs = self.st.get("devices")
         if not devs:
             return self.empty(self.st.get("error") or "Спрашиваю сервер…")
         for d in devs:
-            f = tk.Frame(self.body, bg=CARD, padx=8, pady=6)
+            f = Box(self.body, pad=(8, 6))
             f.pack(fill="x", pady=(0, 5))
             row = tk.Frame(f, bg=CARD)
             row.pack(fill="x")
