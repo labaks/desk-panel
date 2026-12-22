@@ -15,6 +15,7 @@ log = logging.getLogger("widget")
 
 BG, FG, MUTED, OK, BAD, WARN = "#1e2125", "#e8e6e3", "#9aa0a6", "#4ade80", "#f87171", "#fbbf24"
 BTN_HOVER, BTN_ACTIVE = "#33383e", "#e8e6e3"
+ACCENT, ACCENT_HOVER = "#c2560f", "#d9661a"  # главная кнопка пульта
 ICON_FONT = ("Segoe MDL2 Assets", 13)
 CLICK_PX = 8                     # сдвиг мыши меньше этого — клик, больше — перетаскивание
 RADIUS = 14                      # углы панели

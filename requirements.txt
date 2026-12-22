@@ -1,3 +1,4 @@
 comtypes
 hidapi
 claude-usage-widget
+av

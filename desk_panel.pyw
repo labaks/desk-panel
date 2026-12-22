@@ -20,7 +20,7 @@ from ctypes import Structure, byref
 from ctypes.wintypes import DWORD
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from panel import claude, clipboard, clock, gamepad, mouse, pages, server, steam, weather  # noqa: E402
+from panel import claude, clipboard, clock, gamepad, mouse, pages, server, share, steam, weather  # noqa: E402
 from panel.audio import ICON_CHOICES, Audio  # noqa: E402
 from panel.common import (AUDIO_BG, AUDIO_H, AUDIO_LINE, AUDIO_R, BAD, BAR_H, BAR_TRACK, BG,  # noqa: E402
                           BTN_ACTIVE, BTN_HOVER, CARD, CLICK_PX, FG, GAP, ICON_FONT, MUTED, OK, RADIUS,
@@ -28,12 +28,12 @@ from panel.common import (AUDIO_BG, AUDIO_H, AUDIO_LINE, AUDIO_R, BAD, BAR_H, BA
 from panel.ui import Card, Tip, rr_points  # noqa: E402
 
 SECTIONS = [("server", "Сервер"), ("audio", "Звук"), ("mouse", "Мышь"), ("pad", "Геймпад"),
-            ("tools", "Таймер, будильник, буфер"), ("weather", "Погода"), ("steam", "Загрузки Steam"), ("claude", "Claude")]
+            ("tools", "Таймер, будильник, буфер, передача"), ("weather", "Погода"), ("steam", "Загрузки Steam"), ("claude", "Claude")]
 # строки из нескольких карточек: первая тянется, остальные прижаты вправо (в порядке справа налево)
 ROWS = (("audio", "mouse", "pad"), ("weather", "steam"))
 MOUSE_STALE_H = 24  # мышь шлёт заряд только при событиях: отчёт старше — цифра тусклая
 WEATHER_H, WEATHER_CELL, WEATHER_GAP = 56, 36, 4  # погода: высота мини-карточек, их мин. ширина, промежуток
-TOOLS_H = 28  # строка кнопок: таймер, будильник, буфер обмена
+TOOLS_H = 28  # строка кнопок: таймер, будильник, буфер обмена, передача
 PAGE_MIN, SLIDE_S = (271, 300), 0.22  # страница не меньше этого (если разделов мало); время слайда
 WEATHER_FIRST = 14  # насколько первая мини-карточка шире остальных
 
@@ -133,6 +133,7 @@ class Panel:
         self.tools_cv.bind("<Leave>", lambda e: self.tools_hover(None))
         self.clocks, self.clips = clock.Clocks(), clipboard.Clips()
         self.ring = pages.Ring(self)
+        self.share, self.toast, self.share_note = share.Share(self.q.put), pages.Toast(self), None
         self.sliding, self.tools_hot, self.tools_sig = False, None, None
         self.root.bind("<Escape>", lambda e: self.close_page())
         self.root.bind("<MouseWheel>", lambda e: self.page and self.page.wheel(e))
@@ -190,6 +191,7 @@ class Panel:
         threading.Thread(target=gamepad.pad_worker, args=(self.q.put,), daemon=True).start()
         threading.Thread(target=weather.weather_worker, args=(self.q.put, self.weather_place), daemon=True).start()
         threading.Thread(target=steam.steam_worker, args=(self.q.put,), daemon=True).start()
+        self.share.start()
         self.refresh_server()
         self.root.after(200, self.attach_to_desktop)
         self.root.bind("<Configure>", lambda e: self.root.after_idle(self.keep_on_screen, e), add="+")
@@ -620,14 +622,16 @@ class Panel:
             out.insert(0, head)
         return "\n\n".join(out)
 
-    # ----- таймер, будильник, буфер обмена
-    TOOLS = (("\uE916", pages.TimerPage), ("\uEA8F", pages.AlarmPage), ("\uE77F", pages.ClipPage))
+    # ----- таймер, будильник, буфер обмена, передача
+    TOOLS = (("\uE916", pages.TimerPage), ("\uEA8F", pages.AlarmPage), ("\uE77F", pages.ClipPage),
+             ("\uE8AB", pages.SharePage))
 
     def draw_tools(self):
-        """Три кнопки в одной рамке; у идущего таймера — остаток, у будильника — ближайшее время."""
+        """Кнопки в одной рамке; у идущего таймера — остаток, у будильника — ближайшее время."""
         cv, W, H, r = self.tools_cv, self.tools_cv.winfo_width(), TOOLS_H, AUDIO_R
         t, a = self.clocks.nearest_timer(), self.clocks.nearest_alarm()
-        texts = (clock.fmt_left(self.clocks.left(t)) if t else "", a["time"] if a else "", "")
+        texts = (clock.fmt_left(self.clocks.left(t)) if t else "", a["time"] if a else "", "", "")
+        n = len(self.TOOLS)
         sig = (W, texts, bool(t and "left" in t), self.tools_hot)
         if W < 10 or sig == self.tools_sig:
             return
@@ -635,23 +639,24 @@ class Panel:
         cv.delete("all")
         cv.create_polygon(rr_points(0, 0, W - 1, H - 1, r, r, r, r), fill=AUDIO_BG, outline="")
         for i, (glyph, _) in enumerate(self.TOOLS):
-            x1, x2 = round(i * W / 3), round((i + 1) * W / 3) - 1
+            x1, x2 = round(i * W / n), round((i + 1) * W / n) - 1
             if i == self.tools_hot:
-                rl, rr = (r if i == 0 else 0), (r if i == 2 else 0)
+                rl, rr = (r if i == 0 else 0), (r if i == n - 1 else 0)
                 cv.create_polygon(rr_points(x1, 0, x2, H - 1, rl, rr, rr, rl), fill=BTN_HOVER, outline="")
             if i:
                 cv.create_line(x1, 0, x1, H, fill=AUDIO_LINE)
             cx = (x1 + x2) / 2
             if texts[i]:
                 paused = i == 0 and "left" in t
-                cv.create_text(x1 + 18, H / 2, text=glyph, font=(ICON_FONT[0], 11), fill=MUTED if paused else OK)
-                cv.create_text(x1 + 30, H / 2, text=texts[i], anchor="w", font=("Segoe UI", 9, "bold"),
+                cv.create_text(x1 + 13, H / 2, text=glyph, font=(ICON_FONT[0], 11), fill=MUTED if paused else OK)
+                cv.create_text(x1 + 23, H / 2, text=texts[i], anchor="w", font=("Segoe UI", 9, "bold"),
                                fill=MUTED if paused else FG)
             else:
                 cv.create_text(cx, H / 2, text=glyph, font=(ICON_FONT[0], 11), fill=FG)
 
     def tools_seg(self, x):
-        return min(max(int(x * 3 / max(self.tools_cv.winfo_width(), 1)), 0), 2)
+        n = len(self.TOOLS)
+        return min(max(int(x * n / max(self.tools_cv.winfo_width(), 1)), 0), n - 1)
 
     def tools_hover(self, e):
         i = self.tools_seg(e.x) if e is not None else None
@@ -660,7 +665,8 @@ class Panel:
             self.draw_tools()
             self.tip.hide()
             if i is not None and not self.sliding:
-                self.tip.schedule((pages.now_hint(self.clocks) + ("Буфер обмена: последние тексты",))[i], self.tools_cv)
+                self.tip.schedule((pages.now_hint(self.clocks) + ("Буфер обмена: последние тексты",
+                                                                    "Передача: телефон и телевизор"))[i], self.tools_cv)
 
     def tools_click(self):
         self.open_page(self.TOOLS[self.tools_seg(self.press_x)][1])
@@ -721,12 +727,30 @@ class Panel:
                 self.ring.add(events)
             self.draw_tools()
             if self.page:
-                if events and not isinstance(self.page, pages.ClipPage):
+                if events and isinstance(self.page, (pages.TimerPage, pages.AlarmPage)):
                     self.page.refresh()
                 self.page.tick()
         except Exception:
             log.exception("clock tick")
         self.root.after(500, self.clock_tick)
+
+    # ----- передача (panel/share.py)
+    def show_share(self, e):
+        page = self.page if isinstance(self.page, pages.SharePage) else None
+        if e["kind"] in ("busy", "done", "error", "screen"):
+            self.share_note = (e["kind"], e["text"])
+            if page:
+                page.show_note(self.share_note)
+                if e.get("tv"):
+                    page.show_tv(e["tv"])
+            elif e["kind"] != "busy":  # отправляли из Проводника или страницу уже закрыли
+                self.toast.add(e)
+        else:
+            self.toast.add(e)
+
+    def show_tv(self, st):
+        if isinstance(self.page, pages.SharePage):
+            self.page.show_tv(st)
 
     def clip_tick(self):
         try:
