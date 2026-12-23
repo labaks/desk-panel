@@ -9,7 +9,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from .common import log
+from .common import BAD, OK, WARN, log
 
 WEATHER_EVERY = 30 * 60
 URL = "https://api.open-meteo.com/v1/forecast?"
@@ -37,6 +37,22 @@ def icon(code, day=True):
 
 def text(code):
     return CODES.get(code, ("", "", "?"))[2]
+
+
+def deg(t):
+    return f"{round(t)}°"  # не :.0f — тот пишет «-0°»
+
+
+def temp_color(t):
+    """Цвет температуры: от синего (мороз) через зелёный и жёлтый к красному (жара)."""
+    stops = ((0, "#60a5fa"), (12, OK), (22, WARN), (33, BAD))
+    if t <= stops[0][0]:
+        return stops[0][1]
+    for (t1, c1), (t2, c2) in zip(stops, stops[1:]):
+        if t <= t2:
+            k = (t - t1) / (t2 - t1)
+            return "#" + "".join(f"{round(int(c1[i:i + 2], 16) * (1 - k) + int(c2[i:i + 2], 16) * k):02x}" for i in (1, 3, 5))
+    return stops[-1][1]
 
 
 def fetch(lat, lon):
@@ -84,26 +100,26 @@ def updated(w):
 def tip(w, city=""):
     """Подсказка к «сейчас» (формат блоков — ui.Tip)."""
     out = [f"{city + ' · ' if city else ''}сейчас\n"
-           f"{icon(w['code'], w['day'])}  {text(w['code']).capitalize()}, {w['temp']:.0f}°\n"
-           f"ощущается как {w['feels']:.0f}°",
+           f"{icon(w['code'], w['day'])}  {text(w['code']).capitalize()}, {deg(w['temp'])}\n"
+           f"ощущается как {deg(w['feels'])}",
            f"💨  ветер {w['wind']:.0f} м/с\n💧  влажность {w['hum']:.0f} %"]
     if w["days"]:
         d = w["days"][0]
-        out.append(f"сегодня {d['min']:.0f}…{d['max']:.0f}°\n🌅  восход {d['sunrise']}   🌇  закат {d['sunset']}")
-    out.append(f"~{updated(w)}\nклик — часы / дни")
+        out.append(f"сегодня {round(d['min'])}…{deg(d['max'])}\n🌅  восход {d['sunrise']}   🌇  закат {d['sunset']}")
+    out.append(f"~{updated(w)}\nклик — по часам и дням")
     return "\n\n".join(out)
 
 
 def hour_tip(h):
     out = [f"{day_name(h['date'])}, {h['t']}\n{icon(h['code'], h['day'])}  {text(h['code']).capitalize()}, "
-           f"{h['temp']:.0f}°\nощущается как {h['feels']:.0f}°",
+           f"{deg(h['temp'])}\nощущается как {deg(h['feels'])}",
            f"💨  ветер {h['wind']:.0f} м/с" + (f"\n☔  осадки {h['rain']} %" if h.get("rain") else "")]
     return "\n\n".join(out)
 
 
 def day_tip(d):
     out = [f"{day_name(d['date'], full=True).capitalize()}, {d['date'][8:10]}.{d['date'][5:7]}\n"
-           f"{icon(d['code'])}  {text(d['code']).capitalize()}\n{d['min']:.0f}…{d['max']:.0f}°"]
+           f"{icon(d['code'])}  {text(d['code']).capitalize()}\n{round(d['min'])}…{deg(d['max'])}"]
     if d.get("rain"):
         out.append(f"☔  осадки до {d['rain']} %")
     out.append(f"🌅  восход {d['sunrise']}\n🌇  закат {d['sunset']}")

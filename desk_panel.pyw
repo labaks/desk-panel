@@ -29,13 +29,13 @@ from panel.ui import Card, Tip, rr_points  # noqa: E402
 
 SECTIONS = [("server", "Сервер"), ("audio", "Звук"), ("mouse", "Мышь"), ("pad", "Геймпад"),
             ("tools", "Таймер, будильник, буфер, передача"), ("weather", "Погода"), ("steam", "Загрузки Steam"), ("claude", "Claude")]
-# строки из нескольких карточек: первая тянется, остальные прижаты вправо (в порядке справа налево)
+# строки из нескольких карточек. ROWS[0]: первая тянется, остальные прижаты вправо (в порядке справа налево).
+# ROWS[1]: слева направо, поровну, но не шире половины — одна погода занимает левую половину, правая свободна
 ROWS = (("audio", "mouse", "pad"), ("weather", "steam"))
 MOUSE_STALE_H = 24  # мышь шлёт заряд только при событиях: отчёт старше — цифра тусклая
-WEATHER_H, WEATHER_CELL, WEATHER_GAP = 56, 36, 4  # погода: высота мини-карточек, их мин. ширина, промежуток
+WEATHER_H = 44  # строка погоды и загрузок Steam
 TOOLS_H = 28  # строка кнопок: таймер, будильник, буфер обмена, передача
 PAGE_MIN, SLIDE_S = (271, 300), 0.22  # страница не меньше этого (если разделов мало); время слайда
-WEATHER_FIRST = 14  # насколько первая мини-карточка шире остальных
 
 
 class Panel:
@@ -145,10 +145,10 @@ class Panel:
         self.weather_cv = tk.Canvas(s, height=WEATHER_H, width=60, bg=BG, highlightthickness=0, cursor="hand2")
         self.weather_cv.pack(fill="x")
         self.weather_cv.bind("<Configure>", lambda e: self.draw_weather())
-        self.weather_cv.bind("<Motion>", self.weather_hover)
-        self.weather_cv.bind("<Leave>", lambda e: self.weather_hover(None))
-        self.weather, self.weather_cells, self.weather_hot = None, [], None
-        s2 = self.section("steam", self.row_ws, height=AUDIO_H)
+        self.weather_cv.bind("<Enter>", lambda e: self.weather_hover(True))
+        self.weather_cv.bind("<Leave>", lambda e: self.weather_hover(False))
+        self.weather, self.weather_hot = None, False
+        s2 = self.section("steam", self.row_ws, height=WEATHER_H)
         self.steam_l = tk.Label(s2, text="", bg=CARD, fg=FG, font=("Segoe UI", 10), cursor="hand2")
         self.steam_l.pack(expand=True)
         self.downloads = []
@@ -185,7 +185,7 @@ class Panel:
         for w in self.drag_widgets + self.server_widgets + [self.mouse_l, self.pad_l, self.audio_cv, self.tools_cv,
                                                              self.weather_cv, self.steam_l] + cl_widgets:
             click = {self.audio_cv: self.audio_click, self.tools_cv: self.tools_click, self.steam_l: self.open_steam,
-                     self.weather_cv: self.weather_toggle}.get(w)
+                     self.weather_cv: lambda: self.open_page(pages.WeatherPage)}.get(w)
             self.bind_drag(w, click=click)
         self.layout()
         self.root.bind("<Configure>", self.round_corners, add="+")
@@ -230,6 +230,7 @@ class Panel:
         rows = getattr(self, "rows", {})
         for f in list(self.sec.values()) + list(rows):
             f.pack_forget()
+            f.grid_forget()
         # карточки сверху вниз; в строке первая тянется, остальные справа (первая упакованная — крайняя справа)
         blocks = []
         for key, _ in SECTIONS:
@@ -243,7 +244,12 @@ class Panel:
                 blocks.append(frame)
             vis = [k for k in keys if k not in hidden]
             f = self.sec[key]
-            if key == keys[0]:
+            if keys == ROWS[1]:
+                i, n = vis.index(key), max(len(vis), 2)
+                f.grid(row=0, column=i, sticky="ew", padx=(GAP * i // n, GAP * (n - 1 - i) // n))
+                for c in range(len(keys)):
+                    frame.columnconfigure(c, weight=c < n, uniform="half" if c < n else "")
+            elif key == keys[0]:
                 f.pack(side="left", fill="x", expand=True)
             else:
                 alone = keys[0] not in vis
@@ -695,6 +701,7 @@ class Panel:
     def close_page(self):
         if not self.page or self.sliding:
             return
+        self.tip.hide()
         self.root.focus_set()
         self.slide(self.frame, self.page.frame, self.root.winfo_width(), 1, 0, self.page_closed)
 
@@ -776,65 +783,36 @@ class Panel:
         had = bool(self.weather)
         self.weather = w
         self.draw_weather()
+        if isinstance(self.page, pages.WeatherPage):
+            self.page.refresh()
         if had != bool(w):
             self.layout()
 
-    def weather_days(self):
-        return self.pc.get("weather_mode") == "days"
-
-    def weather_toggle(self):
-        self.pc["weather_mode"] = "hours" if self.weather_days() else "days"
-        save_panel(self.pc)
-        self.tip.hide()
-        self.weather_hot = None
-        self.draw_weather()
-
     def draw_weather(self):
-        """Ряд вертикальных мини-карточек: «сейчас» + ближайшие часы или сегодня + следующие дни.
-        Сколько влезет по ширине; первая выделена."""
+        """Погода сейчас: значок, градусы и «ощущается» (если влезает); по часам и дням — на странице
+        (pages.WeatherPage)."""
         cv, w = self.weather_cv, self.weather
         cv.delete("all")
         W, H = cv.winfo_width(), WEATHER_H
-        self.weather_cells = []
         if W < 10 or not w:
             return
-        n = max(1, (W + WEATHER_GAP - WEATHER_FIRST) // (WEATHER_CELL + WEATHER_GAP))  # первая шире: «сегодня»
-        if self.weather_days():
-            cells = [("сегодня" if not i else f"{weather.WEEKDAYS[datetime.date.fromisoformat(d['date']).weekday()]} "
-                      f"{int(d['date'][8:])}", weather.icon(d["code"]), f"{d['max']:.0f}°", f"{d['min']:.0f}°",
-                      weather.day_tip(d)) for i, d in enumerate(w["days"][:n])]
+        cv.create_polygon(rr_points(0, 0, W - 1, H - 1, AUDIO_R, AUDIO_R, AUDIO_R, AUDIO_R),
+                          fill=BTN_HOVER if self.weather_hot else CARD, outline="")
+        cv.create_text(22, H / 2, text=weather.icon(w["code"], w["day"]), fill=FG, font=("Segoe UI Emoji", 15))
+        x = 42
+        temp = cv.create_text(x, H / 2, text=weather.deg(w["temp"]), anchor="w", fill=FG, font=("Segoe UI", 14, "bold"))
+        sub = cv.create_text(x, 32, text=f"ощущ. {weather.deg(w['feels'])}", anchor="w", fill=MUTED, font=("Segoe UI", 8))
+        if cv.bbox(sub)[2] <= W - 6:
+            cv.coords(temp, x, 15)
         else:
-            cells = [("сейчас", weather.icon(w["code"], w["day"]), f"{w['temp']:.0f}°", None,
-                      weather.tip(w, w.get("city", "")))]
-            cells += [(h["t"][:2], weather.icon(h["code"], h["day"]), f"{h['temp']:.0f}°", None, weather.hour_tip(h))
-                      for h in w["hours"][:n - 1]]
-        n = len(cells)
-        cw = (W - WEATHER_GAP * (n - 1) - WEATHER_FIRST) / n
-        for i, (label, ic, hi, lo, tip) in enumerate(cells):
-            x1 = round(i * (cw + WEATHER_GAP) + (WEATHER_FIRST if i else 0))
-            x2 = round((i + 1) * cw + i * WEATHER_GAP + WEATHER_FIRST) - 1
-            cx = (x1 + x2) / 2
-            fill = BTN_HOVER if i == 0 or i == self.weather_hot else CARD
-            cv.create_polygon(rr_points(x1, 0, x2, H - 1, AUDIO_R, AUDIO_R, AUDIO_R, AUDIO_R), fill=fill, outline="")
-            cv.create_text(cx, 10, text=label, fill=FG if i == 0 else MUTED, font=("Segoe UI", 8))
-            cv.create_text(cx, 27, text=ic, fill=FG, font=("Segoe UI Emoji", 12))
-            if lo is None:
-                cv.create_text(cx, 45, text=hi, fill=FG, font=("Segoe UI", 9, "bold"))
-            else:
-                cv.create_text(cx - 1, 45, text=hi, fill=FG, font=("Segoe UI", 8, "bold"), anchor="e")
-                cv.create_text(cx + 1, 45, text=lo, fill=MUTED, font=("Segoe UI", 8), anchor="w")
-            self.weather_cells.append((x1, x2, tip))
+            cv.delete(sub)
 
-    def weather_hover(self, e):
-        i = None
-        if e is not None:
-            i = next((k for k, (x1, x2, _) in enumerate(self.weather_cells) if x1 <= e.x <= x2 + WEATHER_GAP), None)
-        if i != self.weather_hot:
-            self.weather_hot = i
-            self.draw_weather()
-            self.tip.hide()
-            if i is not None:
-                self.tip.schedule(self.weather_cells[i][2], self.weather_cv)
+    def weather_hover(self, on):
+        self.weather_hot = on
+        self.draw_weather()
+        self.tip.hide()
+        if on and self.weather and not self.sliding:
+            self.tip.schedule(weather.tip(self.weather, self.weather.get("city", "")), self.weather_cv)
 
     # ----- загрузки Steam
     def show_steam(self, downloads):
@@ -848,7 +826,7 @@ class Panel:
                 txt, fg = "⚙ Steam", FG
             else:
                 pct = f"{d['done'] * 100 // d['total']} %" if d["total"] else "…"
-                spd = f" · {steam.fmt_bytes(d['speed'])}/с" if d.get("speed") else ""
+                spd = f"\n{steam.fmt_bytes(d['speed'])}/с" if d.get("speed") else ""
                 txt, fg = f"⬇ {pct}{spd}", OK
             self.steam_l.config(text=txt + (f" +{len(downloads) - 1}" if len(downloads) > 1 else ""), fg=fg)
         if had != bool(downloads):

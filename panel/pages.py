@@ -1,4 +1,4 @@
-"""Страницы Панели (таймеры, будильники, буфер обмена, передача), окно сигнала и уведомление о присланном.
+"""Страницы Панели (таймеры, будильники, буфер обмена, погода, передача), окно сигнала и уведомление о присланном.
 Страница занимает всё окно Панели; выезд сбоку и возврат — Panel.open_page / close_page."""
 import datetime
 import os
@@ -9,9 +9,9 @@ import webbrowser
 from tkinter import filedialog
 from tkinter import font as tkfont
 
-from . import clipboard, clock, hush, share
-from .common import ACCENT, ACCENT_HOVER, BAD, BG, BTN_ACTIVE, BTN_HOVER, CARD, CLICK_PX, FG, MUTED, OK
-from .ui import TIP_LINE, Box, Pill, Segments, work_area
+from . import clipboard, clock, hush, share, weather
+from .common import ACCENT, ACCENT_HOVER, BAD, BAR_TRACK, BG, BTN_ACTIVE, BTN_HOVER, CARD, CARD_R, CLICK_PX, FG, MUTED, OK
+from .ui import TIP_LINE, Box, Pill, Segments, rr_points, work_area
 
 F, FB, FS, FBIG = ("Segoe UI", 10), ("Segoe UI", 10, "bold"), ("Segoe UI", 9), ("Segoe UI", 14, "bold")
 STOP = "#b3261e"                 # «Закончить трансляцию»
@@ -63,7 +63,7 @@ class Page:
         self.head = tk.Frame(f, bg=BG)
         self.head.pack(fill="x", pady=(0, 6))
         button(self.head, "‹  Назад", panel.close_page).pack(side="left")
-        tk.Label(self.head, text=self.title, bg=BG, fg=FG, font=FB).pack(side="left", padx=8)
+        tk.Label(self.head, text=self.title, bg=BG, fg=FG, font=FB).pack(side="left", padx=8, pady=(0, 2))  # вровень с «Назад»
         self.cv = None
         self.build()
         if not self.cv:
@@ -322,6 +322,154 @@ class ClipPage(Page):
         if c in self.panel.clips.items:
             fn(c)
         self.refresh()
+
+
+class WeatherPage(Page):
+    """Погода: сверху ряд мини-карточек на сутки (колесо или клик — дальше), ниже — дни."""
+    title = "🌤  Погода"
+    CELL, GAP, HOUR_H, LINE_H = 38, 4, 68, 3     # мини-карточка часа: мин. ширина, промежуток, высота; полоска прокрутки
+    RAIN, RAIN_MIN = "#7ab8ff", 10               # осадки от 10 % — подписью
+
+    def build(self):
+        self.city = tk.Label(self.head, bg=BG, fg=MUTED, font=FS)
+        self.city.pack(side="right")
+        self.hours = tk.Canvas(self.frame, bg=BG, highlightthickness=0, width=10, height=self.HOUR_H, cursor="hand2")
+        self.hours.pack(fill="x")
+        self.line = tk.Canvas(self.frame, bg=BG, highlightthickness=0, width=10, height=self.LINE_H)
+        self.line.pack(fill="x", pady=(4, 6))
+        self.cv = tk.Canvas(self.frame, bg=BG, highlightthickness=0, width=10, height=10)
+        self.cv.pack(fill="both", expand=True)
+        self.at, self.fit, self.step_w, self.job = 0, 1, 1, None    # первый видимый час, сколько видно, шаг в пикселях
+        self.cells, self.days, self.hot = [], [], None
+        self.hours.bind("<Configure>", lambda e: self.draw_hours())
+        self.line.bind("<Configure>", lambda e: self.show_at(self.at * self.step_w))
+        self.cv.bind("<Configure>", lambda e: self.draw_days())
+        self.hours.bind("<Motion>", lambda e: self.over(self.hours, int(self.hours.canvasx(e.x) // self.step_w)))
+        self.cv.bind("<Motion>", lambda e: self.over(self.cv, int(e.y * len(self.days) // max(self.cv.winfo_height(), 1))))
+        for w in (self.hours, self.cv):
+            w.bind("<Leave>", lambda e: self.over(None, None))
+        on_click(self.hours, lambda: self.scroll(self.fit - 1, wrap=True))
+
+    def refresh(self):
+        self.panel.tip.hide()
+        self.draw_hours()
+        self.draw_days()
+
+    def draw_hours(self):
+        cv, w, W, H = self.hours, self.panel.weather, self.hours.winfo_width(), self.HOUR_H
+        cv.delete("all")
+        self.cells, self.hot = [], None
+        if W < 10 or not w:
+            return
+        self.city.config(text=cut(w.get("city", ""), FS, 90))
+        self.cells = [("сейчас", weather.icon(w["code"], w["day"]), w["temp"], None, weather.tip(w))]
+        for h in w["hours"]:
+            day = weather.WEEKDAYS[datetime.date.fromisoformat(h["date"]).weekday()] + " " if h["t"] == "00:00" else ""
+            self.cells.append((day + h["t"][:2], weather.icon(h["code"], h["day"]), h["temp"], h.get("rain"), weather.hour_tip(h)))
+        self.fit = max(1, (W + self.GAP) // (self.CELL + self.GAP))
+        self.step_w = (W + self.GAP) / self.fit
+        for i, (label, icon, temp, rain, _) in enumerate(self.cells):
+            x1, x2 = round(i * self.step_w), round((i + 1) * self.step_w) - self.GAP - 1
+            cx = (x1 + x2) / 2
+            cv.create_polygon(rr_points(x1, 0, x2, H - 1, CARD_R, CARD_R, CARD_R, CARD_R), fill=self.fill_of(i), outline="",
+                              tags=f"c{i}")
+            cv.create_text(cx, 11, text=label, fill=FG if i == 0 or " " in label else MUTED,
+                           font=("Segoe UI", 8 if i else 7))
+            cv.create_text(cx, 28, text=icon, fill=FG, font=("Segoe UI Emoji", 12))
+            cv.create_text(cx, 45, text=weather.deg(temp), fill=FG, font=("Segoe UI", 9, "bold"))
+            if rain is not None and rain >= self.RAIN_MIN:
+                cv.create_text(cx, 59, text=f"{rain}%", fill=self.RAIN, font=("Segoe UI", 8))
+        cv.config(scrollregion=(0, 0, round(len(self.cells) * self.step_w) - self.GAP, H))
+        self.at = min(self.at, max(len(self.cells) - self.fit, 0))
+        self.show_at(self.at * self.step_w)
+
+    def fill_of(self, i):
+        return BTN_HOVER if i == 0 else CARD
+
+    def show_at(self, x):
+        """Сдвинуть ряд часов на x пикселей и показать место на полоске под ним."""
+        total, W = max(round(len(self.cells) * self.step_w) - self.GAP, 1), self.line.winfo_width()
+        self.hours.xview_moveto(x / total)
+        self.line.delete("all")
+        if len(self.cells) <= self.fit or W < 10:
+            return
+        k, r = W / total, self.LINE_H // 2
+        for x1, x2, color in ((0, W, CARD), (x * k, min((x + self.hours.winfo_width()) * k, W), MUTED)):
+            self.line.create_polygon(rr_points(x1, 0, x2 - 1, self.LINE_H - 1, r, r, r, r), fill=color, outline="")
+
+    def scroll(self, by, wrap=False):
+        """Перелистнуть часы; wrap — с конца снова в начало."""
+        last = max(len(self.cells) - self.fit, 0)
+        to = 0 if wrap and self.at >= last else max(0, min(self.at + by, last))
+        if to == self.at or self.panel.sliding:
+            return
+        self.over(None, None)
+        if self.job:
+            self.panel.root.after_cancel(self.job)
+        self.at, start, end, t0 = to, self.hours.canvasx(0), to * self.step_w, time.perf_counter()
+
+        def step():
+            k = min((time.perf_counter() - t0) / 0.18, 1)
+            self.show_at(start + (end - start) * (1 - (1 - k) ** 3))
+            self.job = self.panel.root.after(8, step) if k < 1 else None
+        step()
+
+    def wheel(self, e):
+        self.scroll(-2 if e.delta > 0 else 2)
+
+    def draw_days(self):
+        """Дни одной карточкой: день, значок, осадки, от и до; полоска — место дня в разбросе всей недели."""
+        cv, w, W, H = self.cv, self.panel.weather, self.cv.winfo_width(), self.cv.winfo_height()
+        cv.delete("all")
+        self.days, self.hot = w["days"] if w else [], None
+        if W < 10 or not self.days:
+            return
+        cv.create_polygon(rr_points(0, 0, W - 1, H - 1, CARD_R, CARD_R, CARD_R, CARD_R), fill=CARD, outline="")
+        lo, hi = min(d["min"] for d in self.days), max(d["max"] for d in self.days)
+        x1, x2, n = 150, W - 42, len(self.days)
+        for i, d in enumerate(self.days):
+            top, bottom = i * H / n, (i + 1) * H / n
+            y = (top + bottom) / 2
+            cv.create_polygon(rr_points(0, top, W - 1, bottom - 1, *(CARD_R,) * 4), fill=CARD, outline="", tags=f"c{i}")
+            name = weather.day_name(d["date"])
+            cv.create_text(10, y, text=name if len(name) > 2 else f"{name} {int(d['date'][8:])}", anchor="w",
+                           fill=FG if i == 0 else MUTED, font=FS)
+            cv.create_text(74, y, text=weather.icon(d["code"]), fill=FG, font=("Segoe UI Emoji", 11))
+            if (d.get("rain") or 0) >= self.RAIN_MIN:
+                cv.create_text(116, y, text=f"{d['rain']}%", anchor="e", fill=self.RAIN, font=("Segoe UI", 8))
+            cv.create_text(x1 - 6, y, text=weather.deg(d["min"]), anchor="e", fill=MUTED, font=FS)
+            cv.create_text(W - 9, y, text=weather.deg(d["max"]), anchor="e", fill=FG, font=("Segoe UI", 9, "bold"))
+            self.bar(x1, x2, y, lo, hi, d["min"], d["max"])
+
+    def bar(self, x1, x2, y, lo, hi, t1, t2):
+        """Полоска дня: где он между самым холодным (lo) и самым тёплым (hi) за неделю, цвет — по температуре."""
+        k = (x2 - x1) / max(hi - lo, 1)
+        self.cv.create_line(x1, y, x2, y, fill=BAR_TRACK, width=4, capstyle="round")
+        a, b = x1 + (t1 - lo) * k, x1 + (t2 - lo) * k
+        n = max(round((b - a) / 3), 1)
+        for i in range(n):           # закруглены только концы: соседние куски лежат внахлёст
+            p, q = a + (b - a) * i / n, a + (b - a) * (i + 1) / n
+            self.cv.create_line(p, y, q, y, fill=weather.temp_color(lo + (q - x1) / k), width=4, capstyle="round")
+
+    def over(self, cv, i):
+        """Подсветить час или день под курсором и показать подсказку."""
+        items = self.cells if cv is self.hours else self.days if cv is self.cv else []
+        hot = (cv, i) if i is not None and 0 <= i < len(items) and not self.panel.sliding else None
+        if hot == self.hot:
+            return
+        if self.hot:
+            old, j = self.hot
+            old.itemconfig(f"c{j}", fill=self.fill_of(j) if old is self.hours else CARD)
+        self.hot = hot
+        self.panel.tip.hide()
+        if not hot:
+            return
+        cv.itemconfig(f"c{i}", fill=BTN_HOVER)
+        if cv is self.hours:
+            self.panel.tip.schedule(items[i][4], cv)
+        else:
+            H = cv.winfo_height()
+            self.panel.tip.schedule(weather.day_tip(items[i]), cv, (round(i * H / len(items)), round((i + 1) * H / len(items))))
 
 
 def big(parent, icon, text, cmd, main=False, pad=5):

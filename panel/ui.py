@@ -2,6 +2,7 @@
 import ctypes
 import math
 import tkinter as tk
+from tkinter import font as tkfont
 
 from .common import BG, BTN_HOVER, CARD, CARD_PAD, CARD_R, FG, MUTED
 
@@ -76,7 +77,9 @@ class Pill(tk.Canvas):
         super().__init__(parent, bg=parent.cget("bg"), highlightthickness=0, width=1, height=1, cursor="hand2")
         self.look, self.pad, self.hot = {"text": text, "icon": icon, "bg": bg, "fg": fg, "hover": hover}, (padx, pady), False
         self.create_text(0, 0, text=icon, font=("Segoe UI", 15), tags="icon")
-        self.create_text(0, 0, text=text, font=font, tags="text")
+        self.create_text(0, 0, text=text, font=font, anchor="n", tags="text")
+        f = tkfont.Font(font=font)
+        self.ascent, self.cap = f.metrics("ascent"), round(f.actual("size") * self.winfo_fpixels("1p") * 0.7)  # высота заглавных
         self.bind("<Configure>", lambda e: self.draw())
         self.bind("<Enter>", lambda e: self.over(True))
         self.bind("<Leave>", lambda e: self.over(False))
@@ -117,7 +120,8 @@ class Pill(tk.Canvas):
         self.tag_lower("bg")
         top = (h - self.hi - self.ht) / 2
         self.coords("icon", w / 2, top + self.hi / 2)
-        self.coords("text", w / 2, top + self.hi + self.ht / 2)
+        # одна подпись — по центру заглавных букв: по высоте строки она выглядит съехавшей вниз
+        self.coords("text", w / 2, round(top + self.hi) if self.hi else (h - self.cap) // 2 + self.cap - self.ascent)
 
 
 class Segments(tk.Canvas):
@@ -165,15 +169,17 @@ class Tip:
     def __init__(self, root):
         self.root, self.win, self.job = root, None, None
 
-    def schedule(self, text, widget):
+    def schedule(self, text, widget, span=None):
+        """span — (верх, низ) нужной строки внутри widget, если он высокий."""
         self.hide()
-        self.job = self.root.after(450, lambda: self.show(text, widget))
+        self.job = self.root.after(450, lambda: self.show(text, widget, span))
 
-    def show(self, text, widget):
+    def show(self, text, widget, span=None):
         """Текст подсказки: блоки через пустую строку, между ними — тонкая линия. Первая строка —
         заголовок (жирный), если в подсказке больше одной строки. Блок, начатый с «~», — мелкий серый."""
         self.job = None
-        x, y = self.root.winfo_pointerx() + 12, widget.winfo_rooty() + widget.winfo_height() + 6
+        top_y, bottom_y = (widget.winfo_rooty() + dy for dy in span or (0, widget.winfo_height()))
+        x, y = self.root.winfo_pointerx() + 12, bottom_y + 6
         self.win = t = tk.Toplevel(self.root)
         t.overrideredirect(True)
         t.attributes("-topmost", True)
@@ -199,7 +205,7 @@ class Tip:
         tw, th = t.winfo_reqwidth(), t.winfo_reqheight()
         left, top, right, bottom = work_area(x, y)
         nx = max(min(x, right - 4 - tw), left)
-        ny = y if y + th <= bottom - 4 else max(widget.winfo_rooty() - th - 6, top)
+        ny = y if y + th <= bottom - 4 else max(top_y - th - 6, top)
         if (nx, ny) != (x, y):
             t.geometry(f"+{nx}+{ny}")
 
