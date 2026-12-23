@@ -20,7 +20,7 @@ from ctypes import Structure, byref
 from ctypes.wintypes import DWORD
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from panel import claude, clipboard, clock, gamepad, mouse, pages, server, share, steam, weather  # noqa: E402
+from panel import claude, clipboard, clock, gamepad, home, mouse, pages, server, share, steam, weather  # noqa: E402
 from panel.audio import ICON_CHOICES, Audio  # noqa: E402
 from panel.common import (AUDIO_BG, AUDIO_H, AUDIO_LINE, AUDIO_R, BAD, BAR_H, BAR_TRACK, BG,  # noqa: E402
                           BTN_ACTIVE, BTN_HOVER, CARD, CLICK_PX, FG, GAP, ICON_FONT, MUTED, OK, RADIUS,
@@ -28,10 +28,10 @@ from panel.common import (AUDIO_BG, AUDIO_H, AUDIO_LINE, AUDIO_R, BAD, BAR_H, BA
 from panel.ui import Card, Tip, rr_points  # noqa: E402
 
 SECTIONS = [("server", "Сервер"), ("audio", "Звук"), ("mouse", "Мышь"), ("pad", "Геймпад"),
-            ("tools", "Таймер, будильник, буфер, передача"), ("weather", "Погода"), ("steam", "Загрузки Steam"), ("claude", "Claude")]
+            ("tools", "Таймер, будильник, буфер, передача"), ("weather", "Погода"), ("home", "Умный дом"), ("steam", "Загрузки Steam"), ("claude", "Claude")]
 # строки из нескольких карточек. ROWS[0]: первая тянется, остальные прижаты вправо (в порядке справа налево).
-# ROWS[1]: слева направо, поровну, но не шире половины — одна погода занимает левую половину, правая свободна
-ROWS = (("audio", "mouse", "pad"), ("weather", "steam"))
+# ROWS[1]: слева направо, поровну, но не шире половины
+ROWS = (("audio", "mouse", "pad"), ("weather", "home", "steam"))
 MOUSE_STALE_H = 24  # мышь шлёт заряд только при событиях: отчёт старше — цифра тусклая
 WEATHER_H = 44  # строка погоды и загрузок Steam
 TOOLS_H = 28  # строка кнопок: таймер, будильник, буфер обмена, передача
@@ -138,7 +138,7 @@ class Panel:
         self.root.bind("<Escape>", lambda e: self.close_page())
         self.root.bind("<MouseWheel>", lambda e: self.page and self.page.wheel(e))
 
-        # --- погода и загрузки Steam — вторая строка (Steam видна только во время загрузки)
+        # --- погода, умный дом и загрузки Steam — вторая строка (Steam видна только во время загрузки)
         self.row_ws = tk.Frame(self.frame, bg=BG)
         self.drag_widgets.append(self.row_ws)
         s = self.section("weather", self.row_ws, card=False)
@@ -148,6 +148,13 @@ class Panel:
         self.weather_cv.bind("<Enter>", lambda e: self.weather_hover(True))
         self.weather_cv.bind("<Leave>", lambda e: self.weather_hover(False))
         self.weather, self.weather_hot = None, False
+        self.home, self.home_st, self.home_hot = home.Home(self.share, self.q.put), None, False
+        s = self.section("home", self.row_ws, card=False)
+        self.home_cv = tk.Canvas(s, height=WEATHER_H, width=60, bg=BG, highlightthickness=0, cursor="hand2")
+        self.home_cv.pack(fill="x")
+        self.home_cv.bind("<Configure>", lambda e: self.draw_home())
+        self.home_cv.bind("<Enter>", lambda e: self.home_hover(True))
+        self.home_cv.bind("<Leave>", lambda e: self.home_hover(False))
         s2 = self.section("steam", self.row_ws, height=WEATHER_H)
         self.steam_l = tk.Label(s2, text="", bg=CARD, fg=FG, font=("Segoe UI", 10), cursor="hand2")
         self.steam_l.pack(expand=True)
@@ -183,9 +190,10 @@ class Panel:
             w.bind("<Leave>", lambda e: self.tip.hide(), add="+")
 
         for w in self.drag_widgets + self.server_widgets + [self.mouse_l, self.pad_l, self.audio_cv, self.tools_cv,
-                                                             self.weather_cv, self.steam_l] + cl_widgets:
+                                                             self.weather_cv, self.home_cv, self.steam_l] + cl_widgets:
             click = {self.audio_cv: self.audio_click, self.tools_cv: self.tools_click, self.steam_l: self.open_steam,
-                     self.weather_cv: lambda: self.open_page(pages.WeatherPage)}.get(w)
+                     self.weather_cv: lambda: self.open_page(pages.WeatherPage),
+                     self.home_cv: lambda: self.open_page(home.HomePage)}.get(w)
             self.bind_drag(w, click=click)
         self.layout()
         self.root.bind("<Configure>", self.round_corners, add="+")
@@ -196,6 +204,7 @@ class Panel:
         threading.Thread(target=weather.weather_worker, args=(self.q.put, self.weather_place), daemon=True).start()
         threading.Thread(target=steam.steam_worker, args=(self.q.put,), daemon=True).start()
         self.share.start()
+        self.home.start()
         self.refresh_server()
         self.root.after(200, self.attach_to_desktop)
         self.root.bind("<Configure>", lambda e: self.root.after_idle(self.keep_on_screen, e), add="+")
@@ -225,6 +234,8 @@ class Panel:
             hidden.add("pad")  # нет подключённого геймпада — карточки нет
         if not getattr(self, "weather", None):
             hidden.add("weather")  # нет города или ещё нет данных
+        if not home.shown(getattr(self, "home_st", None)):
+            hidden.add("home")  # сушилка не подключена к Домботу или сервер ещё не ответил
         if not getattr(self, "downloads", None):
             hidden.add("steam")  # Steam ничего не качает
         rows = getattr(self, "rows", {})
@@ -249,6 +260,8 @@ class Panel:
                 f.grid(row=0, column=i, sticky="ew", padx=(GAP * i // n, GAP * (n - 1 - i) // n))
                 for c in range(len(keys)):
                     frame.columnconfigure(c, weight=c < n, uniform="half" if c < n else "")
+                if key == "steam":  # втроём мельче, чтобы окно не становилось шире
+                    self.steam_l.config(font=("Segoe UI", 8 if n > 2 else 10))
             elif key == keys[0]:
                 f.pack(side="left", fill="x", expand=True)
             else:
@@ -813,6 +826,26 @@ class Panel:
         self.tip.hide()
         if on and self.weather and not self.sliding:
             self.tip.schedule(weather.tip(self.weather, self.weather.get("city", "")), self.weather_cv)
+
+    # ----- умный дом (panel/home.py)
+    def show_home(self, st):
+        had = home.shown(self.home_st)
+        self.home_st = st
+        self.draw_home()
+        if isinstance(self.page, home.HomePage):
+            self.page.show()
+        if had != home.shown(st):
+            self.layout()
+
+    def draw_home(self):
+        home.draw_card(self.home_cv, self.home_st, self.home_hot, WEATHER_H, AUDIO_R)
+
+    def home_hover(self, on):
+        self.home_hot = on
+        self.draw_home()
+        self.tip.hide()
+        if on and home.shown(self.home_st) and not self.sliding:
+            self.tip.schedule(home.tip(self.home_st), self.home_cv)
 
     # ----- загрузки Steam
     def show_steam(self, downloads):

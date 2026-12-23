@@ -127,6 +127,8 @@ class Pill(tk.Canvas):
 class Segments(tk.Canvas):
     """Переключатель: варианты (значение, подпись, цвет выбранного) встык в одной скруглённой рамке."""
 
+    fill = BG                    # фон невыбранных
+
     def __init__(self, parent, options, now, font, height=26):
         super().__init__(parent, bg=parent.cget("bg"), highlightthickness=0, width=1, height=height, cursor="hand2")
         self.options, self.now, self.font, self.hot = options, now, font, None
@@ -150,7 +152,7 @@ class Segments(tk.Canvas):
             return
         self.delete("all")
         r = min(CARD_R, h // 2)
-        self.create_polygon(rr_points(0, 0, w - 1, h - 1, r, r, r, r), fill=BG, outline="")
+        self.create_polygon(rr_points(0, 0, w - 1, h - 1, r, r, r, r), fill=self.fill, outline="")
         for i, (value, text, color) in enumerate(self.options):
             x1, x2 = round(i * w / n), round((i + 1) * w / n) - 1
             on = value == self.now
@@ -160,7 +162,10 @@ class Segments(tk.Canvas):
                                     outline="")
             if i:
                 self.create_line(x1, 0, x1, h, fill=TIP_LINE)
-            self.create_text((x1 + x2) / 2, h / 2, text=text, font=self.font, fill="#ffffff" if on else MUTED)
+            self.label((x1 + x2) / 2, h / 2, text, "#ffffff" if on else MUTED)
+
+    def label(self, x, y, text, color):
+        self.create_text(x, y, text=text, font=self.font, fill=color)
 
 
 class Tip:
