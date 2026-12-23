@@ -235,7 +235,7 @@ class Panel:
         if not getattr(self, "weather", None):
             hidden.add("weather")  # нет города или ещё нет данных
         if not home.shown(getattr(self, "home_st", None)):
-            hidden.add("home")  # сушилка не подключена к Домботу или сервер ещё не ответил
+            hidden.add("home")  # к Домботу ничего не подключено или сервер ещё не ответил
         if not getattr(self, "downloads", None):
             hidden.add("steam")  # Steam ничего не качает
         rows = getattr(self, "rows", {})

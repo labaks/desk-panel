@@ -28,6 +28,18 @@ MASKS = {
     'power': (
         'c-ocF!4<$D2m??@%OcK_1>A|zqAe=ap7iDy@{m$4PpyA5JMM4;H&L7>X7XMN%OX!R)f?Q*3z3Z<Yc1K%i0mgLY`r52c?|e=<d2A?'
         'Dbc{8lHu43aJ${o0YLme#Q'),
+    'play': (
+        'c-o!N-3fp|3<Kbdmd!F+Myq-p=%ojuef&u25AdO=ZdKY?*RoDz7@&w=271w95uG-aX^-~1*UTB_+b*mnG;d?O*X;)){?q|=vOqT'),
+    'pause': (
+        'c-qyFu?+w)48k}qpK+Q`Ym=c$=60$FguH?Dh_R&rw_1r*$#IZ6V!7JSuD6ZB5Sbny+_C{4zg!O'),
+    'stop': (
+        'c-muNpbR+F?}vhVxY&Or-~bV-hcSRU{zFyn|Bo={|Ng-zhRw|m$bN(CK!kw<g~7=H0Jt4Vtp'),
+    'home': (
+        'c-ozi!41GL2m>>kH}hzW=0YPNN!3ToBbbx1P{#OHknlt&4A<eD;|6nBV9QeLN@~eEnKRj&zb27wFx}c>%pGSCBMdvkKjvW+;Ri$?'
+        'X{_o~QT6)27Yx~F+y'),
+    'volume': (
+        'c-p0p%MHLV2tygon|U-wbEzR})z6`74pH>{fkb>exT6%W3MI9K12N6eQaz}QomC#)A?H$^w7(Rf8OqPS5nXG&E<CXD5sTFTYR$mR'
+        'V9YXW7ud$vo!zGC!TH0^5b^VDN<Leg'),
 }
 _made = {}
 

@@ -1,5 +1,5 @@
-"""Умный дом: сушилка воздуха (и следующие устройства) — карточка на главной и страница с управлением.
-С самими устройствами говорит домашний сервер (/api/dev/dryer), здесь — только опрос и кнопки.
+"""Умный дом: сушилка воздуха и робот-пылесос — карточка на главной и страница с управлением.
+С самими устройствами говорит домашний сервер (/api/dev/dryer, /api/dev/vacuum), здесь — только опрос и кнопки.
 Телевизор — в «Передаче» (pages.SharePage), вместе с трансляцией экрана."""
 import json
 import threading
@@ -17,14 +17,19 @@ ON = "#2f6b45"                       # включённое или выбран�
 SMALL = ("Segoe UI", 8)
 ICONS = {"auto": ("auto", "Авто: держит нужную влажность"), "continuities": ("shirt", "Сушка белья: сушит без остановки"),
          "sleep": ("moon", "Сон"), "low": ("fan1", "Вентилятор: тихо"), "high": ("fan2", "Вентилятор: сильно")}
+DOES = {"start": "play", "pause": "pause", "stay": "stop", "home": "home"}      # кнопки пылесоса: какие сейчас нужны, решает сервер
 
 
 class Home:
-    """Опрос и команды; новое состояние приходит в очередь Панели как ("home", состояние)."""
+    """Опрос и команды; новое состояние приходит в очередь Панели как ("home", (сушилка, пылесос)). None — ещё не спрашивали."""
 
     def __init__(self, share, put):
         self.share, self.put = share, put
-        self.state, self.at, self.busy, self.error = None, 0, 0, ""
+        self.dryer, self.vacuum, self.at, self.busy, self.error = None, None, 0, 0, ""
+
+    @property
+    def state(self):
+        return self.dryer, self.vacuum
 
     def start(self):
         threading.Thread(target=self.loop, daemon=True).start()
@@ -35,22 +40,24 @@ class Home:
                 self.ask()
             time.sleep(5)
 
-    def ask(self, role=None, value=None):
-        """Спросить состояние или сначала поменять настройку. Звать из потока."""
+    def ask(self, name=None, role=None, value=None):
+        """Спросить обо всём или поменять настройку у одного (name — dryer или vacuum). Звать из потока."""
         self.busy += 1
-        try:
-            if role:
-                data = json.dumps({"set": role, "value": value}).encode()
-                r = self.share.call("/api/dev/dryer", data=data, timeout=45, headers={"Content-Type": "application/json"})
-            else:
-                r = self.share.call("/api/dev/dryer", timeout=20)
-            self.state, self.error = r["state"], r.get("error") or ""
-        except ShareError as e:
-            if self.state:               # сервер молчит: карточка остаётся, но говорит об этом
-                self.state = {**self.state, "ok": False, "error": str(e)}
-            self.error = str(e) if role else ""
-        except Exception:
-            log.exception("home")
+        for n in (name,) if name else ("dryer", "vacuum"):
+            try:
+                if role:
+                    data = json.dumps({"set": role, "value": value}).encode()
+                    r = self.share.call("/api/dev/" + n, data=data, timeout=45, headers={"Content-Type": "application/json"})
+                else:
+                    r = self.share.call("/api/dev/" + n, timeout=20)
+                setattr(self, n, r["state"])
+                self.error = r.get("error") or ""
+            except ShareError as e:
+                if getattr(self, n):         # сервер молчит: карточка остаётся, но говорит об этом
+                    setattr(self, n, {**getattr(self, n), "ok": False, "error": str(e)})
+                self.error = str(e) if role else ""
+            except Exception:
+                log.exception("home")
         self.busy -= 1
         self.at = time.time()
         self.put(("home", self.state))
@@ -59,9 +66,14 @@ class Home:
         threading.Thread(target=self.ask, args=what, daemon=True).start()
 
 
-def shown(st):
-    """Есть ли что показывать: сушилка подключена к Домботу."""
+def ready(st):
+    """Подключено ли устройство к Домботу."""
     return bool(st and st.get("ready"))
+
+
+def shown(state):
+    """Есть ли что показывать: подключено хоть одно устройство."""
+    return any(ready(st) for st in state or ())
 
 
 def look(st):
@@ -76,29 +88,54 @@ def trouble(st):
     return st["error"] if not st["ok"] else "Бак полон или вынут" if st["full"] else ", ".join(st["faults"])
 
 
-def tip(st):
-    head = "💧  Сушилка" + ("" if not st["ok"] else " · работает" if st["on"] else " · выключена")
-    if st["ok"]:
-        head += f"\nВ комнате: влажность {look(st)[1]}" + (f", {look(st)[2]}C" if look(st)[2] else "")
-    return "\n\n".join(filter(None, [head, trouble(st), "~клик — управление"]))
+def vac_look(st):
+    """(цвет робота, что делает) для страницы и подсказки; красный — просит помощи."""
+    if not st["ok"]:
+        return MUTED, st["error"]
+    if st["fault"] and not st["home"]:
+        return BAD, st["fault"]
+    return OK if st["clean"] else MUTED, f"Убирает {st['min']} мин" if st["clean"] and st["min"] else st["what"]
 
 
-def draw_card(cv, st, hot, height, radius):
-    """Карточка на главной: капля (зелёная — сушит, серая — выключена, красная — полный бак), влажность и температура."""
+def tip(state):
+    st, vac = state
+    parts = []
+    if ready(st):
+        head = "💧  Сушилка" + ("" if not st["ok"] else " · работает" if st["on"] else " · выключена")
+        if st["ok"]:
+            head += f"\nВ комнате: влажность {look(st)[1]}" + (f", {look(st)[2]}C" if look(st)[2] else "")
+        parts += [head, trouble(st)]
+    if ready(vac):
+        parts.append(f"🤖  {vac['name']}\n{vac_look(vac)[1]}" + (f"\nЗаряд {vac['batt']} %" if vac["ok"] else ""))
+    return "\n\n".join(filter(None, [*parts, "~клик — управление"]))
+
+
+def draw_card(cv, state, hot, height, radius):
+    """Карточка на главной: капля (зелёная — сушит, серая — выключена, красная — полный бак), влажность и температура.
+    О пылесосе здесь — только если просит помощи; сушилки нет — его робот и заряд."""
     cv.delete("all")
     w = cv.winfo_width()
-    if w < 10 or not shown(st):
+    if w < 10 or not shown(state):
         return
     cv.create_polygon(rr_points(0, 0, w - 1, height - 1, radius, radius, radius, radius), fill=BTN_HOVER if hot else CARD, outline="")
-    color, hum, temp = look(st)
-    wide, bad = w >= 100, "нет связи" if not st["ok"] else "полный бак" if st["full"] else "ошибка" if st["faults"] else ""
+    st, vac = state
+    help_ = ready(vac) and vac_look(vac)[0] == BAD
+    if ready(st):
+        icon, (color, big, temp), alive = "💧", look(st), st["ok"]
+        bad = "нет связи" if not st["ok"] else "полный бак" if st["full"] else "ошибка" if st["faults"] else "робот застрял" if help_ else ""
+    else:
+        icon, color, big, temp, alive = "🤖", vac_look(vac)[0], f"{vac['batt']} %" if vac["ok"] else "—", "", vac["ok"]
+        bad = "нет связи" if not alive else "застрял" if help_ else ""
+    wide = w >= 100
     icon_x, x, y = 18 if wide else 13, 34 if wide else 25, 15 if bad or not wide else height / 2
-    cv.create_text(icon_x, height / 2, text="💧", fill=color, font=("Segoe UI Emoji", 15 if wide else 11))
-    main = cv.create_text(x, y, text=hum, anchor="w", fill=FG if st["ok"] else MUTED, font=("Segoe UI", 14 if wide else 12, "bold"))
+    cv.create_text(icon_x, height / 2, text=icon, fill=BAD if help_ and not wide else color, font=("Segoe UI Emoji", 15 if wide else 11))
+    main = cv.create_text(x, y, text=big, anchor="w", fill=FG if alive else MUTED, font=("Segoe UI", 14 if wide else 12, "bold"))
     if wide:
         cv.create_text(cv.bbox(main)[2] + 5, y, text=temp, anchor="w", fill=FG, font=("Segoe UI", 14))
+    if not wide and bad == "робот застрял":
+        bad = "застрял"
     if bad or not wide:          # втроём с погодой и Steam места мало: температура — второй строкой
-        cv.create_text(x, 32, text=bad or temp, anchor="w", fill=BAD if color == BAD else MUTED, font=SMALL)
+        cv.create_text(x, 32, text=bad or temp, anchor="w", fill=BAD if BAD in (color, help_ and BAD) else MUTED, font=SMALL)
 
 
 class Icons(Segments):
@@ -122,7 +159,8 @@ class Icons(Segments):
 
 
 class HomePage(Page):
-    """Умный дом: пока одна сушилка — состояние и включение, нужная влажность, режим, вентилятор, блокировка. Таймер — на сайте."""
+    """Умный дом. Сушилка: включение, нужная влажность, режим, вентилятор, блокировка (таймер — на сайте).
+    Пылесос: начать или пауза, на базу, подать голос (мощность и щётки — на сайте)."""
     title = "🔌  Умный дом"
 
     def build(self):
@@ -135,9 +173,9 @@ class HomePage(Page):
         if not h.busy and time.time() - h.at > PAGE_S:
             h.run()
 
-    def send(self, role, value):
+    def send(self, role, value, name="dryer"):
         self.wait_l.config(text="…")
-        self.home.run(role, value)
+        self.home.run(name, role, value)
 
     def show(self):
         """Пришло новое состояние; перерисовать, только если что-то изменилось, — иначе опрос съест нажатие."""
@@ -146,10 +184,42 @@ class HomePage(Page):
             self.refresh()
 
     def fill(self):
-        st, err = self.drawn = self.home.state, self.home.error
+        (st, vac), err = self.drawn = self.home.state, self.home.error
         self.panel.tip.hide()            # подсказка могла остаться от значка, которого уже нет
-        if not shown(st):
+        if not shown(self.home.state):
             return self.empty((st or {}).get("error") or "Спрашиваю сервер…")
+        if err:
+            self.bad(err)
+        if ready(st):
+            self.fill_dryer(st)
+        if ready(vac):
+            self.fill_vacuum(vac)
+
+    def bad(self, text):
+        tk.Label(self.body, text=text, bg=BG, fg=BAD, font=FS, justify="left", wraplength=250).pack(anchor="w", pady=(0, 6))
+
+    def fill_vacuum(self, st):
+        box = Box(self.body, pad=(10, 6))
+        box.pack(fill="x", pady=(0, 6))
+        color, what = vac_look(st)
+        if color == BAD:                 # длинная беда — строкой ниже, рядом со значками ей тесно
+            self.bad(what)
+            what = st["what"]
+        if st["ok"]:
+            row = [(do, DOES[do], text) for do, text in st["buttons"]] + [("find", "volume", "Где он? Подаст голос")]
+            w = Icons(self, box, row, "pause" if st["clean"] else None, lambda value, w: self.send("do", value, "vacuum"))
+            w.fill = BG
+            w.config(width=38 * len(row))
+            w.pack(side="right")
+        tk.Label(box, text="🤖", bg=CARD, fg=color, font=("Segoe UI Emoji", 15), padx=0).pack(side="left")
+        words = tk.Frame(box, bg=CARD)
+        words.pack(side="left", padx=(6, 0))
+        if st["ok"]:
+            tk.Label(words, text=f"{st['batt']} %", bg=CARD, fg=FG, font=("Segoe UI", 11, "bold"), padx=0, pady=0).pack(anchor="w")
+        tk.Label(words, text=what, bg=CARD, fg=MUTED, font=SMALL, padx=0, pady=0, justify="left",
+                 wraplength=(200 - 38 * len(row)) if st["ok"] else 200).pack(anchor="w")
+
+    def fill_dryer(self, st):
         box = Box(self.body, pad=(10, 6))
         box.pack(fill="x", pady=(0, 6))
         color, hum, temp = look(st)
@@ -158,14 +228,13 @@ class HomePage(Page):
         tk.Label(box, text=temp, bg=CARD, fg=FG, font=("Segoe UI", 17), padx=0).pack(side="left")
         if st["ok"]:
             self.toggle(box, "on", st["on"], "power", "Включить", "Выключить", BG).pack(side="right")
-        bad = err or trouble(st)
-        if bad:
-            tk.Label(self.body, text=bad, bg=BG, fg=BAD, font=FS, justify="left", wraplength=250).pack(anchor="w", pady=(0, 6))
+        if trouble(st):
+            self.bad(trouble(st))
         if not st["ok"]:
             return
         self.steps(st)
         row = tk.Frame(self.body, bg=BG)
-        row.pack(fill="x")
+        row.pack(fill="x", pady=(0, 6))
         parts = [(len(st["modes"]), self.choice(row, "mode", st["modes"], st["mode"])),
                  (len(st["fans"]), self.choice(row, "fan", st["fans"], None if st["how"] else st["fan"]))]
         if st["lock"] is not None:
