@@ -9,6 +9,7 @@
 panel/screen.py раздаёт экран и звук (порт screen_port); телевизор и браузеры берут поток прямо отсюда.
 Доска: с тем же запросом входящих приходят правки, сделанные на доске с телефона (panel/board.py).
 Проводник: «Отправить» → «Домбот — на телефон / на телевизор» (send.pyw) просит о том же эту же программу.
+Пульт 8BitDo Micro (отдельный скрипт AutoHotkey) управляет телевизором тоже через неё: POST /tv, см. Share.remote.
 
 config.json: "urls" — адреса сервера, "device_key" — ключ этого компьютера (сайт → «Передача» → «Компьютеры»),
 необязательные "share_dir", "share_port" и "screen_port".
@@ -42,6 +43,7 @@ PORT, SCREEN_PORT = 8791, 8792
 WAIT_S, POLL_S, RETRY_S = 25, 5, 30
 LINK_S = 24 * 3600
 MAX_QUEUE = 50
+PLAYS = ("playing", "paused", "loading")      # состояния телевизора, когда идёт наш файл
 PHOTO = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
 MEDIA = PHOTO + (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav")
 # присланное такого вида не запускаем по клику — только показываем в папке
@@ -398,15 +400,35 @@ class Share:
         """Состояние телевизора (после команды — новое); ошибки — словарём, как у сервера. Звать из потока.
         what: cmd и value | url | screen="start", "stop", "show" | role="id:роль" | monitor="id:номер"."""
         try:
-            if not what:
-                return self.call("/api/dev/tv", timeout=15)
-            r = self.call("/api/dev/tv", data=json.dumps(what).encode(), timeout=45,
-                          headers={"Content-Type": "application/json"})
-            if r.get("error"):
-                self.say("error", text=r["error"])
-            return r["tv"]
+            st, err = self._tv(what)
         except ShareError as e:
             return {"ok": False, "error": str(e)}
+        if err:
+            self.say("error", text=err)
+        return st
+
+    def _tv(self, what):
+        """(состояние, текст ошибки команды или '')."""
+        if not what:
+            return self.call("/api/dev/tv", timeout=15), ""
+        r = self.call("/api/dev/tv", data=json.dumps(what).encode(), timeout=45, headers={"Content-Type": "application/json"})
+        return r["tv"], r.get("error") or ""
+
+    def remote(self, what):
+        """То же для пульта 8BitDo Micro: команда как в tv() (пустая — только спросить), ответ — строки «ключ=значение».
+        mode: file | photo | screen | site — идёт наше; other — чужое приложение; idle; off — телевизор не отвечает."""
+        try:
+            st, err = self._tv(what)
+        except ShareError as e:
+            st, err = {}, str(e)
+        live, state, kind = st.get("live") or {}, st.get("state"), st.get("kind")
+        mode = "off" if not st.get("ok") else "photo" if state in PLAYS and kind == "image" else \
+            "file" if state in PLAYS else kind if state == "page" else state
+        out = {"error": err, "mode": mode, "state": state, "title": st.get("title"), "vol": st.get("volume"),
+               "muted": int(bool(st.get("muted"))), "pos": st.get("pos"), "dur": st.get("dur"), "queue": st.get("queue"),
+               "live": live.get("state"), "can": " ".join(live.get("can") or []), "text": live.get("text"),
+               "why": st.get("error") or live.get("error")}
+        return "".join(f"{k}={' '.join(str('' if v is None else v).split())}\n" for k, v in out.items())
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -415,7 +437,8 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """GET /m/<пропуск>/<имя> — файл телевизору (с Range); POST /send — просьба send.pyw, только с этого компьютера."""
+    """GET /m/<пропуск>/<имя> — файл телевизору (с Range); POST /send — просьба send.pyw,
+    POST /tv — пульт 8BitDo Micro; оба — только с этого компьютера и с пропуском из share.token."""
     protocol_version = "HTTP/1.1"
     timeout = 120
 
@@ -483,16 +506,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         sh = self.server.share
         n = int(self.headers.get("Content-Length") or 0)
-        ok = (self.client_address[0] == "127.0.0.1" and self.path == "/send" and n < 1_000_000
+        ok = (self.client_address[0] == "127.0.0.1" and self.path in ("/send", "/tv") and n < 1_000_000
               and hmac.compare_digest(self.headers.get("X-Share-Token", "").encode(), sh.token.encode()))
         if not ok:
             self.close_connection = True
             return self.plain(403)
         try:
-            d = json.loads(self.rfile.read(n))
-            to, paths = d["to"], [str(p) for p in d["paths"]]
+            d = dict(json.loads(self.rfile.read(n) or b"{}"))
+            to, paths = ("", []) if self.path == "/tv" else (d["to"], [str(p) for p in d["paths"]])
         except (ValueError, KeyError, TypeError):
             return self.plain(400)
+        if self.path == "/tv":
+            return self.plain(200, sh.remote(d))
         if to not in ("phone", "tv"):
             return self.plain(400)
         sh.send(to, paths)
